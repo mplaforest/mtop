@@ -13,6 +13,7 @@ use crate::gpu::GpuInfo;
 use crate::mem::{self, MemInfo};
 use crate::net::NetSampler;
 use crate::procs::{ProcInfo, ProcSampler};
+use crate::sockets::{self, Socket};
 use crate::snapshot::Snapshot;
 use crate::ssh::{self, Cmd, ConnectError, RemoteLink, ShellCmd, ShellEvent, Target};
 
@@ -47,6 +48,7 @@ pub struct MenuEntry {
 
 pub const MENU: &[MenuEntry] = &[
     MenuEntry { label: "Processes", key: 'P', needs_remote: false },
+    MenuEntry { label: "Network connections", key: 'N', needs_remote: false },
     MenuEntry { label: "Connect to a host (SSH)", key: 'S', needs_remote: false },
     MenuEntry { label: "Open terminal", key: 'T', needs_remote: true },
     MenuEntry { label: "Disconnect", key: 'D', needs_remote: true },
@@ -68,6 +70,8 @@ pub enum View {
     Processes,
     /// Details and journal entries for one process.
     Detail,
+    /// Listening and connected sockets, with traffic counters, full screen.
+    Network,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,6 +138,10 @@ pub struct App {
     pub selected_pid: Option<u32>,
     /// Scroll position of the process table, kept between frames.
     pub table_state: TableState,
+    /// Sockets from the last refresh, shown in the network view.
+    pub sockets: Vec<Socket>,
+    /// Scroll position and highlighted row of the network view.
+    pub socket_table: TableState,
     /// The process shown in the detail view, if any.
     pub detail: Option<ProcDetail>,
     /// Journal lines for `detail`, or the reason they could not be read.
@@ -182,6 +190,8 @@ impl App {
             sort_desc: true,
             selected_pid: None,
             table_state: TableState::default(),
+            sockets: Vec::new(),
+            socket_table: TableState::default(),
             detail: None,
             detail_logs: Ok(Vec::new()),
             cpu_sampler: CpuSampler::new(),
@@ -433,6 +443,7 @@ impl App {
 
     /// Updates every panel from one snapshot, local or remote.
     fn apply(&mut self, snap: &Snapshot) {
+        self.sockets = sockets::parse(&snap.sockets);
         self.cpu = self.cpu_sampler.sample(snap);
         self.gpus = snap.gpus.clone();
         self.mem = mem::parse(snap);
@@ -553,10 +564,17 @@ impl App {
                 self.detail = None;
                 self.view = View::Processes;
             }
-            View::Processes => self.view = View::Dashboard,
+            View::Processes | View::Network => self.view = View::Dashboard,
             View::Dashboard => {}
         }
         self.message = None;
+    }
+
+    /// Opens the network view, with the first socket highlighted.
+    fn open_network(&mut self) {
+        self.message = None;
+        self.view = View::Network;
+        self.socket_table.select(if self.sockets.is_empty() { None } else { Some(0) });
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
@@ -690,13 +708,26 @@ impl App {
                     self.message = None;
                     self.view = View::Processes;
                 }
+                KeyCode::Char('N') => self.open_network(),
                 _ => self.process_list_key(key.code),
             },
             View::Processes => match key.code {
                 KeyCode::Char('q') | KeyCode::Char('Q') => return Action::Quit,
                 KeyCode::Esc | KeyCode::Backspace => self.back(),
                 KeyCode::Enter => self.open_detail(),
+                KeyCode::Char('N') => self.open_network(),
                 _ => self.process_list_key(key.code),
+            },
+            View::Network => match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') => return Action::Quit,
+                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('N') => self.back(),
+                KeyCode::Up => self.move_socket(-1),
+                KeyCode::Down => self.move_socket(1),
+                KeyCode::PageUp => self.move_socket(-10),
+                KeyCode::PageDown => self.move_socket(10),
+                KeyCode::Home => self.socket_table.select(Some(0)),
+                KeyCode::End => self.socket_table.select(self.sockets.len().checked_sub(1)),
+                _ => {}
             },
             View::Detail => match key.code {
                 KeyCode::Char('q') | KeyCode::Char('Q') => return Action::Quit,
@@ -708,13 +739,23 @@ impl App {
         Action::None
     }
 
+    /// Moves the highlight in the network view, stopping at the first and last socket.
+    fn move_socket(&mut self, delta: isize) {
+        if self.sockets.is_empty() {
+            return;
+        }
+        let current = self.socket_table.selected().unwrap_or(0) as isize;
+        let max = self.sockets.len() as isize - 1;
+        self.socket_table.select(Some((current + delta).clamp(0, max) as usize));
+    }
+
     /// Sort and selection keys, shared by the dashboard and the process view.
     fn process_list_key(&mut self, code: KeyCode) {
         match code {
             KeyCode::Char('c') | KeyCode::Char('C') => self.set_sort(SortKey::Cpu),
             KeyCode::Char('r') | KeyCode::Char('R') => self.set_sort(SortKey::Mem),
             KeyCode::Char('i') | KeyCode::Char('I') => self.set_sort(SortKey::Pid),
-            KeyCode::Char('n') | KeyCode::Char('N') => self.set_sort(SortKey::Name),
+            KeyCode::Char('n') => self.set_sort(SortKey::Name),
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::PageUp => self.move_selection(-10),

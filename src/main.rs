@@ -7,6 +7,7 @@ mod mem;
 mod net;
 mod procs;
 mod snapshot;
+mod sockets;
 mod ssh;
 mod ui;
 

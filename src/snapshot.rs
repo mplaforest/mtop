@@ -49,6 +49,8 @@ pub struct Snapshot {
     /// One raw /proc/<pid>/stat line per process.
     pub proc_stats: Vec<String>,
     pub gpus: Vec<GpuInfo>,
+    /// Raw output of `ss -H -tunapi`: every socket, with its owner and TCP byte counters.
+    pub sockets: String,
 }
 
 impl Snapshot {
@@ -75,6 +77,7 @@ impl Snapshot {
             mounts: local_mounts(),
             proc_stats,
             gpus: gpu::read_gpus(),
+            sockets: local_sockets(),
         }
     }
 
@@ -99,6 +102,7 @@ impl Snapshot {
             mounts: parse_remote_mounts(&get("mounts")),
             proc_stats: get("procs").lines().map(str::to_string).collect(),
             gpus: gpu::parse_nvidia_smi(&get("gpu")),
+            sockets: get("sockets"),
         }
     }
 }
@@ -133,6 +137,7 @@ df -P -T -B1 2>/dev/null | tail -n +2 | while read dev type total used avail cap
 done
 echo "@@procs"
 for d in /proc/[0-9]*; do cat "$d/stat" 2>/dev/null; done
+echo "@@sockets"; ss -H -tunapi 2>/dev/null
 echo "@@end"
 "#;
 
@@ -306,4 +311,13 @@ fn statvfs_usage(mount: &str) -> Option<(u64, u64)> {
     let free = buf.f_bfree as u64 * frsize;
     // Same "used" figure as `df`: total minus free blocks.
     Some((total, total.saturating_sub(free)))
+}
+
+/// Every socket on this machine, as `ss` prints it. Empty if `ss` is not installed.
+fn local_sockets() -> String {
+    std::process::Command::new("ss")
+        .args(["-H", "-tunapi"])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default()
 }

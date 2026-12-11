@@ -12,6 +12,7 @@ use crate::gpu::GpuInfo;
 use crate::mem::MemInfo;
 use crate::net::NetSampler;
 use crate::procs::ProcInfo;
+use crate::sockets::{Direction, Socket};
 
 const BAR_FILL: char = '█';
 const BAR_EMPTY: char = '░';
@@ -36,6 +37,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match app.view {
         View::Dashboard => draw_dashboard(frame, main, app),
         View::Processes => draw_processes(frame, main, app),
+        View::Network => draw_sockets_view(frame, main, app),
         View::Detail => draw_detail(frame, main, app),
     }
     if let Some(shell_area) = shell_area {
@@ -454,6 +456,85 @@ fn draw_disks(frame: &mut Frame, area: Rect, mounts: &[MountUsage]) {
 
 // ---------------------------------------------------------------------------- Processes
 
+/// Full-screen network view: live rate per interface on top, then every socket with its
+/// owner and, for TCP, the bytes sent and received since the connection opened.
+fn draw_sockets_view(frame: &mut Frame, area: Rect, app: &mut App) {
+    let rows_needed = app.net.ifaces.len().max(1) as u16 + 2;
+    let [traffic, table_area] =
+        Layout::vertical([Constraint::Length(rows_needed.min(12)), Constraint::Fill(1)]).areas(area);
+
+    let block = Block::bordered().title(" Traffic (live) ");
+    let inner = block.inner(traffic);
+    frame.render_widget(block, traffic);
+    let lines: Vec<Line> = if app.net.ifaces.is_empty() {
+        vec![Line::from("no network interfaces found")]
+    } else {
+        app.net
+            .ifaces
+            .iter()
+            .map(|i| {
+                Line::from(vec![
+                    Span::raw(format!("{:<12} ", i.name)),
+                    Span::styled(format!("↓ {:<14}", fmt_rate(i.rx_bytes_per_sec)), Style::default().fg(Color::Green)),
+                    Span::styled(format!("↑ {}", fmt_rate(i.tx_bytes_per_sec)), Style::default().fg(Color::Magenta)),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines), inner);
+
+    let listening = app.sockets.iter().filter(|s| s.is_listening()).count();
+    let incoming = app.sockets.iter().filter(|s| s.direction == Direction::Incoming).count();
+    let outgoing = app.sockets.iter().filter(|s| s.direction == Direction::Outgoing).count();
+    let title = format!(
+        " Sockets  listening {listening} · incoming {incoming} · outgoing {outgoing}  (sent/received: since connection opened) "
+    );
+
+    let header = Row::new(["PROTO", "STATE", "DIR", "LOCAL", "REMOTE", "PROCESS", "SENT", "RECEIVED"])
+        .style(Style::default().add_modifier(Modifier::BOLD));
+    let rows: Vec<Row> = app.sockets.iter().map(socket_row).collect();
+    let widths = [
+        Constraint::Length(5),
+        Constraint::Length(9),
+        Constraint::Length(4),
+        Constraint::Min(20),
+        Constraint::Min(20),
+        Constraint::Min(16),
+        Constraint::Length(10),
+        Constraint::Length(10),
+    ];
+    // Keep the highlight on a row that still exists after the list shrinks.
+    if let Some(i) = app.socket_table.selected()
+        && i >= app.sockets.len()
+    {
+        app.socket_table.select(app.sockets.len().checked_sub(1));
+    }
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(Block::bordered().title(title))
+        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+    frame.render_stateful_widget(table, table_area, &mut app.socket_table);
+}
+
+fn socket_row(s: &Socket) -> Row<'static> {
+    let dir = match s.direction {
+        Direction::Incoming => "IN",
+        Direction::Outgoing => "OUT",
+        Direction::None => "",
+    };
+    let bytes = |v: Option<u64>| v.map(|b| fmt_bytes(b as f64)).unwrap_or_else(|| "-".into());
+    Row::new([
+        s.proto.clone(),
+        s.state.clone(),
+        dir.to_string(),
+        s.local.clone(),
+        s.peer.clone(),
+        s.process.clone(),
+        bytes(s.bytes_sent),
+        bytes(s.bytes_received),
+    ])
+}
+
 fn draw_processes(frame: &mut Frame, area: Rect, app: &mut App) {
     let arrow = if app.sort_desc { "▼" } else { "▲" };
     // The red P marks the shortcut key: pressing P opens the full process view.
@@ -603,7 +684,10 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
             let secs = app.interval.as_secs();
             let help = match app.view {
                 View::Dashboard => format!(
-                    " q quit  M menu  P processes  S ssh  t refresh ({secs}s)  c/r/i/n sort  ↑↓ select"
+                    " q quit  M menu  P processes  N network  S ssh  t refresh ({secs}s)  c/r/i/n sort  ↑↓ select"
+                ),
+                View::Network => format!(
+                    " Esc back  N back  ↑↓ PgUp PgDn Home End scroll  t refresh ({secs}s)  q quit"
                 ),
                 View::Processes => format!(
                     " Esc back  M menu  Enter details  S ssh  t refresh ({secs}s)  c/r/i/n sort  ↑↓ PgUp PgDn Home End select  q quit"
