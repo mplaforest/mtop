@@ -13,7 +13,7 @@ use crate::gpu::GpuInfo;
 use crate::mem::{self, MemInfo};
 use crate::net::NetSampler;
 use crate::procs::{ProcInfo, ProcSampler};
-use crate::sockets::{self, Socket};
+use crate::sockets::{self, Socket, WebSummary};
 use crate::snapshot::Snapshot;
 use crate::ssh::{self, Cmd, ConnectError, RemoteLink, ShellCmd, ShellEvent, Target};
 
@@ -140,6 +140,8 @@ pub struct App {
     pub table_state: TableState,
     /// Sockets from the last refresh, shown in the network view.
     pub sockets: Vec<Socket>,
+    /// Web server clients from the last refresh. `None` when no nginx or Apache runs here.
+    pub web: Option<WebSummary>,
     /// Scroll position and highlighted row of the network view.
     pub socket_table: TableState,
     /// The process shown in the detail view, if any.
@@ -191,6 +193,7 @@ impl App {
             selected_pid: None,
             table_state: TableState::default(),
             sockets: Vec::new(),
+            web: None,
             socket_table: TableState::default(),
             detail: None,
             detail_logs: Ok(Vec::new()),
@@ -444,6 +447,7 @@ impl App {
     /// Updates every panel from one snapshot, local or remote.
     fn apply(&mut self, snap: &Snapshot) {
         self.sockets = sockets::parse(&snap.sockets);
+        self.web = sockets::web_summary(&self.sockets);
         self.cpu = self.cpu_sampler.sample(snap);
         self.gpus = snap.gpus.clone();
         self.mem = mem::parse(snap);

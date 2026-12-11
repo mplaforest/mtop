@@ -12,7 +12,7 @@ use crate::gpu::GpuInfo;
 use crate::mem::MemInfo;
 use crate::net::NetSampler;
 use crate::procs::ProcInfo;
-use crate::sockets::{Direction, Socket};
+use crate::sockets::{Direction, Socket, WebSummary};
 
 const BAR_FILL: char = '█';
 const BAR_EMPTY: char = '░';
@@ -192,9 +192,12 @@ fn draw_dashboard(frame: &mut Frame, body: Rect, app: &mut App) {
     let cpu_rows = cpu_content_rows(&app.cpu);
     let top_height = (cpu_rows as u16 + 6).clamp(10, (body.height / 2).max(10));
 
-    let [top, middle, bottom] = Layout::vertical([
+    // The web-server panel only takes a row when nginx or Apache runs here.
+    let web_height = if app.web.is_some() { WEB_PANEL_ROWS } else { 0 };
+    let [top, middle, web, bottom] = Layout::vertical([
         Constraint::Length(top_height),
         Constraint::Length(10),
+        Constraint::Length(web_height),
         Constraint::Fill(1),
     ])
     .areas(body);
@@ -214,7 +217,59 @@ fn draw_dashboard(frame: &mut Frame, body: Rect, app: &mut App) {
     draw_network(frame, net_area, &app.net);
     draw_disks(frame, disk_area, &app.mounts);
 
+    if let Some(summary) = &app.web {
+        draw_web_panel(frame, web, summary);
+    }
+
     draw_processes(frame, bottom, app);
+}
+
+/// Rows the web-server panel takes: border, header, and up to five clients.
+const WEB_PANEL_ROWS: u16 = 8;
+
+/// Who is connected to the nginx or Apache on this machine, busiest clients first.
+fn draw_web_panel(frame: &mut Frame, area: Rect, web: &WebSummary) {
+    let title = format!(
+        " Web server: {} — {} connection{} from {} client{} ",
+        web.servers.join(", "),
+        web.connections,
+        if web.connections == 1 { "" } else { "s" },
+        web.clients.len(),
+        if web.clients.len() == 1 { "" } else { "s" },
+    );
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if web.clients.is_empty() {
+        frame.render_widget(Paragraph::new("no incoming connections right now"), inner);
+        return;
+    }
+
+    let header = Row::new(["CLIENT", "CONNS", "PORTS", "SENT", "RECEIVED"])
+        .style(Style::default().add_modifier(Modifier::BOLD));
+    let rows: Vec<Row> = web
+        .clients
+        .iter()
+        .take(5)
+        .map(|c| {
+            Row::new([
+                c.ip.clone(),
+                c.connections.to_string(),
+                c.ports.join(","),
+                fmt_bytes(c.bytes_sent as f64),
+                fmt_bytes(c.bytes_received as f64),
+            ])
+        })
+        .collect();
+    let widths = [
+        Constraint::Min(30),
+        Constraint::Length(7),
+        Constraint::Length(12),
+        Constraint::Length(12),
+        Constraint::Length(12),
+    ];
+    frame.render_widget(Table::new(rows, widths).header(header), inner);
 }
 
 // ---------------------------------------------------------------------------- CPU
