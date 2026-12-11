@@ -1,0 +1,725 @@
+use std::cmp::Ordering;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::widgets::TableState;
+
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use crate::cpu::{CpuSampler, CpuSnapshot};
+use crate::detail::{self, ProcDetail};
+use crate::disk::{DiskSampler, MountUsage};
+use crate::gpu::GpuInfo;
+use crate::mem::{self, MemInfo};
+use crate::net::NetSampler;
+use crate::procs::{ProcInfo, ProcSampler};
+use crate::snapshot::Snapshot;
+use crate::ssh::{self, Cmd, RemoteLink, ShellCmd, ShellEvent, Target};
+
+pub const DEFAULT_INTERVAL_SECS: u64 = 1;
+pub const MAX_INTERVAL_SECS: u64 = 3600;
+
+/// What the keyboard is currently doing. Normal keys act on the current view; while setting
+/// the interval, digits go into a buffer instead.
+pub enum Mode {
+    Normal,
+    SetInterval(String),
+    /// Typing a `user@host[:port]` target to connect to.
+    SshInput(String),
+    /// The M menu, with the highlighted entry.
+    Menu(usize),
+}
+
+/// One line of the M menu. `key` is the shortcut it runs; choosing an entry presses that key.
+pub struct MenuEntry {
+    pub label: &'static str,
+    pub key: char,
+    /// True when the entry only works while connected to a remote host.
+    pub needs_remote: bool,
+}
+
+pub const MENU: &[MenuEntry] = &[
+    MenuEntry { label: "Processes", key: 'P', needs_remote: false },
+    MenuEntry { label: "Connect to a host (SSH)", key: 'S', needs_remote: false },
+    MenuEntry { label: "Open terminal", key: 'T', needs_remote: true },
+    MenuEntry { label: "Disconnect", key: 'D', needs_remote: true },
+    MenuEntry { label: "Set refresh interval", key: 't', needs_remote: false },
+    MenuEntry { label: "Quit", key: 'q', needs_remote: false },
+];
+
+pub enum Action {
+    None,
+    Quit,
+}
+
+/// Which screen is showing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    /// CPU, GPU, memory, network, disks and a short process list.
+    Dashboard,
+    /// Only the process list, full screen.
+    Processes,
+    /// Details and journal entries for one process.
+    Detail,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortKey {
+    Cpu,
+    Mem,
+    Pid,
+    Name,
+}
+
+impl SortKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            SortKey::Cpu => "CPU%",
+            SortKey::Mem => "MEM%",
+            SortKey::Pid => "PID",
+            SortKey::Name => "NAME",
+        }
+    }
+}
+
+/// Height of the terminal panel, including its border.
+pub const SHELL_PANEL_ROWS: u16 = 5;
+
+/// A remote interactive shell shown in the bottom panel.
+pub struct ShellView {
+    pub parser: vt100::Parser,
+    /// True when keys go to the remote shell rather than to mtop.
+    pub focused: bool,
+    /// Terminal size last sent to the remote side, as (rows, cols).
+    size: (u16, u16),
+}
+
+/// vt100 requires non-zero dimensions. `shell_text_size` never returns zero, so this only
+/// guards the type.
+fn nz(v: u16) -> std::num::NonZero<u16> {
+    std::num::NonZero::new(v.max(1)).unwrap_or(std::num::NonZero::<u16>::MIN)
+}
+
+/// Size of the shell's text area for a screen of the given width.
+fn shell_text_size(screen_width: u16) -> (u16, u16) {
+    let rows = SHELL_PANEL_ROWS - 2;
+    let cols = screen_width.saturating_sub(2).max(10);
+    (rows, cols)
+}
+
+pub struct App {
+    pub view: View,
+    pub cpu: CpuSnapshot,
+    pub gpus: Vec<GpuInfo>,
+    pub mem: MemInfo,
+    pub mounts: Vec<MountUsage>,
+    pub procs: Vec<ProcInfo>,
+    pub interval: Duration,
+    pub mode: Mode,
+    /// Short feedback shown in the status bar, such as a rejected interval.
+    pub message: Option<String>,
+    pub last_update: Option<Instant>,
+    pub sort_key: SortKey,
+    /// True when sorting is descending. Pressing the same sort key again flips it.
+    pub sort_desc: bool,
+    /// PID of the highlighted process. Tracked by PID rather than row, so the highlight stays
+    /// on the same process when the list re-sorts on each refresh.
+    pub selected_pid: Option<u32>,
+    /// Scroll position of the process table, kept between frames.
+    pub table_state: TableState,
+    /// The process shown in the detail view, if any.
+    pub detail: Option<ProcDetail>,
+    /// Journal lines for `detail`, or the reason they could not be read.
+    pub detail_logs: Result<Vec<String>, String>,
+
+    /// Set when mtop is showing a remote host instead of this machine.
+    pub remote: Option<RemoteLink>,
+    /// True while a snapshot request is waiting for its reply.
+    in_flight: bool,
+    /// Why the remote connection stopped working, if it has.
+    pub connection_error: Option<String>,
+    /// Interactive shell on the remote host, if one is open.
+    pub shell: Option<ShellView>,
+    /// Terminal size of the whole screen, as last drawn.
+    pub screen: (u16, u16),
+    /// A connection attempt running on its own thread, waiting to finish.
+    pending_connect: Option<Receiver<Result<RemoteLink, String>>>,
+
+    cpu_sampler: CpuSampler,
+    pub net: NetSampler,
+    disk_sampler: DiskSampler,
+    proc_sampler: ProcSampler,
+}
+
+impl App {
+    pub fn new(remote: Option<RemoteLink>) -> Self {
+        Self {
+            remote,
+            in_flight: false,
+            connection_error: None,
+            pending_connect: None,
+            shell: None,
+            screen: (80, 24),
+            view: View::Dashboard,
+            cpu: CpuSnapshot::default(),
+            gpus: Vec::new(),
+            mem: MemInfo::default(),
+            mounts: Vec::new(),
+            procs: Vec::new(),
+            interval: Duration::from_secs(DEFAULT_INTERVAL_SECS),
+            mode: Mode::Normal,
+            message: None,
+            last_update: None,
+            sort_key: SortKey::Cpu,
+            sort_desc: true,
+            selected_pid: None,
+            table_state: TableState::default(),
+            detail: None,
+            detail_logs: Ok(Vec::new()),
+            cpu_sampler: CpuSampler::new(),
+            net: NetSampler::new(),
+            disk_sampler: DiskSampler::new(),
+            proc_sampler: ProcSampler::new(),
+        }
+    }
+
+    /// Called when a refresh is due. Local data is read right away. For a remote host, a
+    /// request is sent to the connection thread and the reply is picked up by `pump`.
+    pub fn tick(&mut self) {
+        match &self.remote {
+            None => {
+                let snap = Snapshot::local();
+                self.apply(&snap);
+            }
+            Some(link) => {
+                if self.in_flight {
+                    return;
+                }
+                if link.request() {
+                    self.in_flight = true;
+                } else {
+                    self.connection_error.get_or_insert_with(|| "connection closed".into());
+                }
+            }
+        }
+    }
+
+    /// Applies any remote replies that have arrived. Never blocks.
+    pub fn pump(&mut self) {
+        self.pump_shell();
+
+        if let Some(rx) = self.pending_connect.take() {
+            match rx.try_recv() {
+                Ok(Ok(link)) => self.use_remote(Some(link)),
+                Ok(Err(e)) => self.message = Some(format!("Connection failed: {e}")),
+                Err(TryRecvError::Empty) => self.pending_connect = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.message = Some("Connection attempt ended unexpectedly".into())
+                }
+            }
+        }
+
+        let Some(link) = &self.remote else { return };
+        let mut replies = Vec::new();
+        let mut closed = false;
+        loop {
+            match link.results.try_recv() {
+                Ok(reply) => replies.push(reply),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+
+        for reply in replies {
+            self.in_flight = false;
+            match reply {
+                Ok(snap) => {
+                    self.connection_error = None;
+                    self.apply(&snap);
+                }
+                Err(e) => self.connection_error = Some(e),
+            }
+        }
+        if closed {
+            self.in_flight = false;
+            self.connection_error
+                .get_or_insert_with(|| "connection closed".into());
+        }
+    }
+
+    /// Switches the data source. `None` returns to this machine. Samplers are reset so that
+    /// rates and CPU deltas are not computed across two different machines.
+    fn use_remote(&mut self, link: Option<RemoteLink>) {
+        let label = link.as_ref().map(|l| l.label.clone());
+        self.message = Some(match &label {
+            Some(l) => format!("Connected to {l}"),
+            None => "Showing this machine".into(),
+        });
+        self.remote = link;
+        self.shell = None;
+        self.in_flight = false;
+        self.connection_error = None;
+        self.cpu_sampler = CpuSampler::new();
+        self.net = NetSampler::new();
+        self.disk_sampler = DiskSampler::new();
+        self.proc_sampler = ProcSampler::new();
+        self.procs.clear();
+        self.selected_pid = None;
+        self.detail = None;
+        if self.view == View::Detail {
+            self.view = View::Processes;
+        }
+        self.tick();
+    }
+
+    /// Whether a menu entry can run now (entries that need a host need a connection).
+    pub fn menu_entry_enabled(&self, entry: &MenuEntry) -> bool {
+        !entry.needs_remote || self.remote.is_some()
+    }
+
+    fn on_menu_key(&mut self, key: KeyEvent, selected: usize) -> Action {
+        let last = MENU.len() - 1;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('M') | KeyCode::Char('m') => self.mode = Mode::Normal,
+            KeyCode::Up => self.mode = Mode::Menu(selected.saturating_sub(1)),
+            KeyCode::Down => self.mode = Mode::Menu((selected + 1).min(last)),
+            KeyCode::Enter => return self.run_menu_entry(selected),
+            KeyCode::Char(c) => {
+                if let Some(i) = MENU.iter().position(|e| e.key.eq_ignore_ascii_case(&c)) {
+                    return self.run_menu_entry(i);
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    /// Runs a menu entry by pressing its shortcut, so the menu and the keys share one code path.
+    fn run_menu_entry(&mut self, index: usize) -> Action {
+        let entry = &MENU[index];
+        if !self.menu_entry_enabled(entry) {
+            self.mode = Mode::Normal;
+            self.message = Some(format!("{} needs a connection (S connects)", entry.label));
+            return Action::None;
+        }
+        let key = KeyCode::Char(entry.key);
+        self.mode = Mode::Normal;
+        self.on_key(KeyEvent::new(key, KeyModifiers::NONE))
+    }
+
+    /// Drops the SSH connection and goes back to showing this machine.
+    fn disconnect(&mut self) {
+        let label = self.host_label().unwrap_or_default().to_string();
+        self.use_remote(None);
+        self.message = Some(format!("Disconnected from {label}"));
+    }
+
+    /// Starts connecting in the background. The result is picked up by `pump`.
+    fn start_connect(&mut self, text: &str) {
+        let target = match Target::parse(text) {
+            Ok(t) => t,
+            Err(e) => {
+                self.message = Some(e);
+                return;
+            }
+        };
+        let label = target.label();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(ssh::connect(target));
+        });
+        self.pending_connect = Some(rx);
+        self.message = Some(format!("Connecting to {label} ..."));
+    }
+
+    /// Opens the remote shell, or focuses it if it is already open.
+    fn open_shell(&mut self) {
+        if let Some(shell) = &mut self.shell {
+            shell.focused = true;
+            return;
+        }
+        let (rows, cols) = shell_text_size(self.screen.0);
+        let sent = self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.send(Cmd::OpenShell { cols, rows }));
+        if !sent {
+            self.message = Some("Not connected".into());
+            return;
+        }
+        self.shell = Some(ShellView {
+            parser: vt100::Parser::new(nz(rows), nz(cols), 0),
+            focused: true,
+            size: (rows, cols),
+        });
+        self.message = None;
+    }
+
+    fn send_shell(&self, cmd: ShellCmd) {
+        if let Some(link) = &self.remote {
+            link.send(Cmd::Shell(cmd));
+        }
+    }
+
+    /// Feeds shell output into the terminal emulator, keeps the remote PTY the same size as the
+    /// panel, and closes the panel when the shell exits.
+    fn pump_shell(&mut self) {
+        let mut closed = false;
+        if let Some(link) = &self.remote {
+            loop {
+                match link.shell_events.try_recv() {
+                    Ok(ShellEvent::Output(bytes)) => {
+                        if let Some(shell) = &mut self.shell {
+                            shell.parser.process(&bytes);
+                        }
+                    }
+                    Ok(ShellEvent::Closed) => {
+                        closed = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if closed {
+            self.shell = None;
+            self.message = Some("Terminal closed".into());
+            return;
+        }
+
+        let wanted = shell_text_size(self.screen.0);
+        let needs_resize = self.shell.as_ref().is_some_and(|s| s.size != wanted);
+        if needs_resize {
+            if let Some(shell) = &mut self.shell {
+                shell.parser.set_size(nz(wanted.0), nz(wanted.1));
+                shell.size = wanted;
+            }
+            self.send_shell(ShellCmd::Resize {
+                cols: wanted.1,
+                rows: wanted.0,
+            });
+        }
+    }
+
+    /// Host label for the title bar, when connected to a remote host.
+    pub fn host_label(&self) -> Option<&str> {
+        self.remote.as_ref().map(|r| r.label.as_str())
+    }
+
+    /// Updates every panel from one snapshot, local or remote.
+    fn apply(&mut self, snap: &Snapshot) {
+        self.cpu = self.cpu_sampler.sample(snap);
+        self.gpus = snap.gpus.clone();
+        self.mem = mem::parse(snap);
+        self.net.sample(snap);
+        self.mounts = self.disk_sampler.sample(snap);
+        self.procs = self
+            .proc_sampler
+            .sample(snap, self.cpu.ticks_delta, self.mem.total_kib);
+        self.sort_procs();
+        self.refresh_detail();
+        self.last_update = Some(Instant::now());
+    }
+
+    /// Keeps the open detail view current. If the process has exited, go back to the process
+    /// list and say so.
+    fn refresh_detail(&mut self) {
+        if self.view != View::Detail || self.remote.is_some() {
+            return;
+        }
+        let Some(current) = self.detail.as_ref() else { return };
+        let (pid, name) = (current.pid, current.name.clone());
+        match detail::load(pid, &name) {
+            Some(fresh) => self.detail = Some(fresh),
+            None => {
+                self.detail = None;
+                self.view = View::Processes;
+                self.message = Some(format!("Process {pid} exited"));
+            }
+        }
+    }
+
+    pub fn sort_procs(&mut self) {
+        let key = self.sort_key;
+        let desc = self.sort_desc;
+        self.procs.sort_by(|a, b| {
+            let ord = match key {
+                SortKey::Cpu => a.cpu_pct.partial_cmp(&b.cpu_pct).unwrap_or(Ordering::Equal),
+                SortKey::Mem => a.mem_pct.partial_cmp(&b.mem_pct).unwrap_or(Ordering::Equal),
+                SortKey::Pid => a.pid.cmp(&b.pid),
+                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            };
+            // Tie-break on PID so the order is stable between refreshes.
+            let ord = ord.then(a.pid.cmp(&b.pid));
+            if desc { ord.reverse() } else { ord }
+        });
+        // Keep the highlight on the same PID; if that process has gone, fall back to the top.
+        if self.selected_pid.is_none_or(|pid| !self.procs.iter().any(|p| p.pid == pid)) {
+            self.selected_pid = self.procs.first().map(|p| p.pid);
+        }
+    }
+
+    /// Row index of the highlighted process, for the table widget.
+    pub fn selected_index(&self) -> Option<usize> {
+        let pid = self.selected_pid?;
+        self.procs.iter().position(|p| p.pid == pid)
+    }
+
+    fn set_sort(&mut self, key: SortKey) {
+        if self.sort_key == key {
+            self.sort_desc = !self.sort_desc;
+        } else {
+            self.sort_key = key;
+            // Numbers and names read naturally in different default directions.
+            self.sort_desc = matches!(key, SortKey::Cpu | SortKey::Mem);
+        }
+        self.sort_procs();
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.procs.is_empty() {
+            return;
+        }
+        let current = self.selected_index().unwrap_or(0) as isize;
+        let max = self.procs.len() as isize - 1;
+        let next = (current + delta).clamp(0, max) as usize;
+        self.selected_pid = Some(self.procs[next].pid);
+    }
+
+    fn select_edge(&mut self, last: bool) {
+        let target = if last { self.procs.last() } else { self.procs.first() };
+        self.selected_pid = target.map(|p| p.pid);
+    }
+
+    /// Opens the detail view for the highlighted process and loads its journal.
+    fn open_detail(&mut self) {
+        if self.remote.is_some() {
+            self.message = Some("Process details are only available for the local machine".into());
+            return;
+        }
+        let Some(pid) = self.selected_pid else { return };
+        let name = self
+            .procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        match detail::load(pid, &name) {
+            Some(d) => {
+                self.detail = Some(d);
+                self.detail_logs = detail::journal(pid);
+                self.view = View::Detail;
+                self.message = None;
+            }
+            None => self.message = Some(format!("Process {pid} has exited")),
+        }
+    }
+
+    fn reload_logs(&mut self) {
+        if let Some(d) = &self.detail {
+            self.detail_logs = detail::journal(d.pid);
+            self.message = Some("Journal reloaded".into());
+        }
+    }
+
+    fn back(&mut self) {
+        match self.view {
+            View::Detail => {
+                self.detail = None;
+                self.view = View::Processes;
+            }
+            View::Processes => self.view = View::Dashboard,
+            View::Dashboard => {}
+        }
+        self.message = None;
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        // While the remote shell has focus, keys belong to it. Ctrl+] hands them back to mtop.
+        let shell_focused = self.shell.as_ref().is_some_and(|s| s.focused);
+        if shell_focused && matches!(self.mode, Mode::Normal) {
+            // Ctrl+] arrives from the terminal as byte 0x1D, which crossterm reports as Ctrl+5.
+            let leave = matches!(key.code, KeyCode::Char(']') | KeyCode::Char('5'))
+                && key.modifiers.contains(KeyModifiers::CONTROL);
+            if leave {
+                if let Some(shell) = &mut self.shell {
+                    shell.focused = false;
+                }
+                self.message = Some("Terminal unfocused (T returns to it)".into());
+            } else if let Some(bytes) = key_bytes(key) {
+                self.send_shell(ShellCmd::Input(bytes));
+            }
+            return Action::None;
+        }
+
+        // Ctrl+C always quits, whatever mode we are in.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Action::Quit;
+        }
+
+        if let Mode::Menu(selected) = self.mode {
+            return self.on_menu_key(key, selected);
+        }
+
+        if let Mode::SshInput(buf) = &mut self.mode {
+            match key.code {
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && buf.len() < 255 => {
+                    buf.push(c)
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Esc => self.mode = Mode::Normal,
+                KeyCode::Enter => {
+                    let text = std::mem::take(buf);
+                    self.mode = Mode::Normal;
+                    self.start_connect(text.trim());
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+
+        if let Mode::SetInterval(buf) = &mut self.mode {
+            match key.code {
+                KeyCode::Char(c) if c.is_ascii_digit() && buf.len() < 4 => buf.push(c),
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Esc => self.mode = Mode::Normal,
+                KeyCode::Enter => {
+                    let text = std::mem::take(buf);
+                    self.mode = Mode::Normal;
+                    self.apply_interval(&text);
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+
+        // Keys that mean the same thing on every screen.
+        match key.code {
+            KeyCode::Char('T') if self.remote.is_some() => {
+                self.open_shell();
+                return Action::None;
+            }
+            KeyCode::Char('T') => {
+                self.message = Some("The terminal needs a connection (S connects)".into());
+                return Action::None;
+            }
+            KeyCode::Char('M') => {
+                self.message = None;
+                self.mode = Mode::Menu(0);
+                return Action::None;
+            }
+            KeyCode::Char('t') => {
+                self.message = None;
+                self.mode = Mode::SetInterval(String::new());
+                return Action::None;
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                self.message = None;
+                self.mode = Mode::SshInput(String::new());
+                return Action::None;
+            }
+            KeyCode::Char('l') | KeyCode::Char('L') | KeyCode::Char('d') | KeyCode::Char('D')
+                if self.remote.is_some() =>
+            {
+                self.disconnect();
+                return Action::None;
+            }
+            _ => {}
+        }
+
+        match self.view {
+            View::Dashboard => match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => return Action::Quit,
+                KeyCode::Char('p') | KeyCode::Char('P') => {
+                    self.message = None;
+                    self.view = View::Processes;
+                }
+                _ => self.process_list_key(key.code),
+            },
+            View::Processes => match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') => return Action::Quit,
+                KeyCode::Esc | KeyCode::Backspace => self.back(),
+                KeyCode::Enter => self.open_detail(),
+                _ => self.process_list_key(key.code),
+            },
+            View::Detail => match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') => return Action::Quit,
+                KeyCode::Esc | KeyCode::Backspace => self.back(),
+                KeyCode::Char('r') | KeyCode::Char('R') => self.reload_logs(),
+                _ => {}
+            },
+        }
+        Action::None
+    }
+
+    /// Sort and selection keys, shared by the dashboard and the process view.
+    fn process_list_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('c') | KeyCode::Char('C') => self.set_sort(SortKey::Cpu),
+            KeyCode::Char('r') | KeyCode::Char('R') => self.set_sort(SortKey::Mem),
+            KeyCode::Char('i') | KeyCode::Char('I') => self.set_sort(SortKey::Pid),
+            KeyCode::Char('n') | KeyCode::Char('N') => self.set_sort(SortKey::Name),
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
+            KeyCode::PageUp => self.move_selection(-10),
+            KeyCode::PageDown => self.move_selection(10),
+            KeyCode::Home => self.select_edge(false),
+            KeyCode::End => self.select_edge(true),
+            _ => {}
+        }
+    }
+
+    fn apply_interval(&mut self, text: &str) {
+        match text.parse::<u64>() {
+            Ok(secs) if (1..=MAX_INTERVAL_SECS).contains(&secs) => {
+                self.interval = Duration::from_secs(secs);
+                self.message = Some(format!("Refresh set to {secs}s"));
+            }
+            _ => {
+                self.message = Some(format!(
+                    "Refresh not changed: enter a whole number from 1 to {MAX_INTERVAL_SECS}"
+                ));
+            }
+        }
+    }
+}
+
+/// Bytes a terminal would send for this key, so the remote shell receives what was typed.
+fn key_bytes(key: KeyEvent) -> Option<Vec<u8>> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let bytes: &[u8] = match key.code {
+        KeyCode::Char(c) if ctrl => {
+            let lower = c.to_ascii_lowercase();
+            return if lower.is_ascii_lowercase() || ('@'..='_').contains(&lower) {
+                Some(vec![(lower as u8) & 0x1f])
+            } else {
+                None
+            };
+        }
+        KeyCode::Char(c) => return Some(c.to_string().into_bytes()),
+        KeyCode::Enter => b"\r",
+        KeyCode::Backspace => b"\x7f",
+        KeyCode::Tab => b"\t",
+        KeyCode::BackTab => b"\x1b[Z",
+        KeyCode::Esc => b"\x1b",
+        KeyCode::Up => b"\x1b[A",
+        KeyCode::Down => b"\x1b[B",
+        KeyCode::Right => b"\x1b[C",
+        KeyCode::Left => b"\x1b[D",
+        KeyCode::Home => b"\x1b[H",
+        KeyCode::End => b"\x1b[F",
+        KeyCode::PageUp => b"\x1b[5~",
+        KeyCode::PageDown => b"\x1b[6~",
+        KeyCode::Delete => b"\x1b[3~",
+        KeyCode::Insert => b"\x1b[2~",
+        _ => return None,
+    };
+    Some(bytes.to_vec())
+}
