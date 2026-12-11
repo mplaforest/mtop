@@ -14,7 +14,7 @@ use crate::mem::{self, MemInfo};
 use crate::net::NetSampler;
 use crate::procs::{ProcInfo, ProcSampler};
 use crate::snapshot::Snapshot;
-use crate::ssh::{self, Cmd, RemoteLink, ShellCmd, ShellEvent, Target};
+use crate::ssh::{self, Cmd, ConnectError, RemoteLink, ShellCmd, ShellEvent, Target};
 
 pub const DEFAULT_INTERVAL_SECS: u64 = 1;
 pub const MAX_INTERVAL_SECS: u64 = 3600;
@@ -26,6 +26,13 @@ pub enum Mode {
     SetInterval(String),
     /// Typing a `user@host[:port]` target to connect to.
     SshInput(String),
+    /// No key worked for `target`; typing its password. `buf` is shown as asterisks, and
+    /// `note` explains why the prompt came back (for example, a rejected password).
+    SshPassword {
+        target: Target,
+        buf: String,
+        note: Option<String>,
+    },
     /// The M menu, with the highlighted entry.
     Menu(usize),
 }
@@ -143,7 +150,8 @@ pub struct App {
     /// Terminal size of the whole screen, as last drawn.
     pub screen: (u16, u16),
     /// A connection attempt running on its own thread, waiting to finish.
-    pending_connect: Option<Receiver<Result<RemoteLink, String>>>,
+    /// A connection attempt running in the background, with the target it is for.
+    pending_connect: Option<(Target, Receiver<Result<RemoteLink, ConnectError>>)>,
 
     cpu_sampler: CpuSampler,
     pub net: NetSampler,
@@ -208,11 +216,23 @@ impl App {
     pub fn pump(&mut self) {
         self.pump_shell();
 
-        if let Some(rx) = self.pending_connect.take() {
+        if let Some((target, rx)) = self.pending_connect.take() {
             match rx.try_recv() {
                 Ok(Ok(link)) => self.use_remote(Some(link)),
+                Ok(Err(ConnectError::PasswordRequired(note))) => {
+                    if matches!(self.mode, Mode::Normal) {
+                        self.mode = Mode::SshPassword {
+                            target,
+                            buf: String::new(),
+                            note,
+                        };
+                        self.message = None;
+                    } else {
+                        self.message = Some(format!("Password needed for {}: press S to connect again", target.label()));
+                    }
+                }
                 Ok(Err(e)) => self.message = Some(format!("Connection failed: {e}")),
-                Err(TryRecvError::Empty) => self.pending_connect = Some(rx),
+                Err(TryRecvError::Empty) => self.pending_connect = Some((target, rx)),
                 Err(TryRecvError::Disconnected) => {
                     self.message = Some("Connection attempt ended unexpectedly".into())
                 }
@@ -317,21 +337,23 @@ impl App {
         self.message = Some(format!("Disconnected from {label}"));
     }
 
-    /// Starts connecting in the background. The result is picked up by `pump`.
+    /// Starts connecting in the background from the `S` prompt. The result is picked up by `pump`.
     fn start_connect(&mut self, text: &str) {
-        let target = match Target::parse(text) {
-            Ok(t) => t,
-            Err(e) => {
-                self.message = Some(e);
-                return;
-            }
-        };
+        match Target::parse(text) {
+            Ok(target) => self.begin_connect(target, None),
+            Err(e) => self.message = Some(e),
+        }
+    }
+
+    /// Starts one connection attempt in the background, with an optional password.
+    fn begin_connect(&mut self, target: Target, password: Option<String>) {
         let label = target.label();
         let (tx, rx) = mpsc::channel();
+        let attempt = target.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(ssh::connect(target));
+            let _ = tx.send(ssh::connect(attempt, password));
         });
-        self.pending_connect = Some(rx);
+        self.pending_connect = Some((target, rx));
         self.message = Some(format!("Connecting to {label} ..."));
     }
 
@@ -577,6 +599,33 @@ impl App {
                     let text = std::mem::take(buf);
                     self.mode = Mode::Normal;
                     self.start_connect(text.trim());
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+
+        if let Mode::SshPassword { buf, .. } = &mut self.mode {
+            match key.code {
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && buf.len() < 1024 => {
+                    buf.push(c)
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Esc => {
+                    self.mode = Mode::Normal;
+                    self.message = Some("Connection cancelled".into());
+                }
+                KeyCode::Enter => {
+                    if let Mode::SshPassword { target, buf, .. } =
+                        std::mem::replace(&mut self.mode, Mode::Normal)
+                        && !buf.is_empty()
+                    {
+                        self.begin_connect(target, Some(buf));
+                    } else {
+                        self.message = Some("Connection cancelled: no password entered".into());
+                    }
                 }
                 _ => {}
             }

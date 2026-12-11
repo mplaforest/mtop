@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use russh::client::{self, Handle, Msg};
+use russh::client::{self, Handle, KeyboardInteractiveAuthResponse, Msg};
 use russh::keys::agent::client::AgentClient;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::{self, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -106,11 +106,33 @@ impl RemoteLink {
     }
 }
 
-/// Connects and authenticates, then starts the background thread. Returns an error without
-/// starting the UI if the host key is not trusted or no key works.
-pub fn connect(target: Target) -> Result<RemoteLink, String> {
+/// Why a connection attempt did not produce a link.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// No key worked and no password was supplied yet. The caller should ask for one and
+    /// connect again. The note explains a rejected password, if one was tried.
+    PasswordRequired(Option<String>),
+    /// The attempt failed for good: unknown host key, unreachable host, and so on.
+    Failed(String),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConnectError::PasswordRequired(Some(note)) => write!(f, "{note}"),
+            ConnectError::PasswordRequired(None) => write!(f, "a password is required"),
+            ConnectError::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// Connects and authenticates, then starts the background thread. Keys are tried first; if
+/// none works, the password (when given) is tried by password and keyboard-interactive
+/// authentication. Returns an error without starting the UI if the host key is not trusted
+/// or authentication fails.
+pub fn connect(target: Target, password: Option<String>) -> Result<RemoteLink, ConnectError> {
     let label = target.label();
-    let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
+    let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), ConnectError>>();
     let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
     let (res_tx, res_rx) = std_mpsc::channel::<Result<Snapshot, String>>();
     let (shell_tx, shell_rx) = std_mpsc::channel::<ShellEvent>();
@@ -122,14 +144,14 @@ pub fn connect(target: Target) -> Result<RemoteLink, String> {
         {
             Ok(rt) => rt,
             Err(e) => {
-                let _ = ready_tx.send(Err(format!("could not start async runtime: {e}")));
+                let _ = ready_tx.send(Err(ConnectError::Failed(format!("could not start async runtime: {e}"))));
                 return;
             }
         };
 
         rt.block_on(async move {
             let reason = Arc::new(Mutex::new(None::<String>));
-            let mut handle = match open(&target, reason.clone()).await {
+            let mut handle = match open(&target, reason.clone(), password.as_deref()).await {
                 Ok(h) => {
                     let _ = ready_tx.send(Ok(()));
                     h
@@ -192,7 +214,7 @@ pub fn connect(target: Target) -> Result<RemoteLink, String> {
             shell_events: shell_rx,
         }),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err("connection thread stopped unexpectedly".into()),
+        Err(_) => Err(ConnectError::Failed("connection thread stopped unexpectedly".into())),
     }
 }
 
@@ -243,7 +265,11 @@ impl client::Handler for Verifier {
     }
 }
 
-async fn open(target: &Target, reason: Arc<Mutex<Option<String>>>) -> Result<Handle<Verifier>, String> {
+async fn open(
+    target: &Target,
+    reason: Arc<Mutex<Option<String>>>,
+    password: Option<&str>,
+) -> Result<Handle<Verifier>, ConnectError> {
     let config = Arc::new(client::Config {
         inactivity_timeout: Some(Duration::from_secs(60)),
         keepalive_interval: Some(Duration::from_secs(15)),
@@ -260,17 +286,24 @@ async fn open(target: &Target, reason: Arc<Mutex<Option<String>>>) -> Result<Han
         Ok(h) => h,
         Err(e) => {
             let refused = reason.lock().ok().and_then(|r| r.clone());
-            return Err(refused.unwrap_or_else(|| format!("could not connect to {}:{}: {e}", target.host, target.port)));
+            return Err(ConnectError::Failed(refused.unwrap_or_else(|| {
+                format!("could not connect to {}:{}: {e}", target.host, target.port)
+            })));
         }
     };
 
-    authenticate(&mut handle, &target.user).await?;
+    authenticate(&mut handle, &target.user, password).await?;
     Ok(handle)
 }
 
 /// Tries the SSH agent first, then the default key files in ~/.ssh. Keys with a passphrase
-/// are only usable through the agent, since mtop does not ask for passphrases yet.
-async fn authenticate(handle: &mut Handle<Verifier>, user: &str) -> Result<(), String> {
+/// are only usable through the agent, since mtop does not ask for passphrases yet. If no key
+/// works, the password is tried; without one, the caller is asked for it.
+async fn authenticate(
+    handle: &mut Handle<Verifier>,
+    user: &str,
+    password: Option<&str>,
+) -> Result<(), ConnectError> {
     let mut notes: Vec<String> = Vec::new();
 
     match AgentClient::connect_env().await {
@@ -314,7 +347,56 @@ async fn authenticate(handle: &mut Handle<Verifier>, user: &str) -> Result<(), S
         }
     }
 
-    Err(format!("authentication failed for {user}: {}", notes.join("; ")))
+    let Some(password) = password else {
+        return Err(ConnectError::PasswordRequired(None));
+    };
+
+    // Whatever goes wrong here, ask again rather than give up, so a typo does not mean
+    // starting over. Esc in the prompt is the way out.
+    if let Ok(result) = handle.authenticate_password(user, password).await
+        && result.success()
+    {
+        return Ok(());
+    }
+    if let Ok(true) = keyboard_interactive(handle, user, password).await {
+        return Ok(());
+    }
+    Err(ConnectError::PasswordRequired(Some(format!(
+        "Password rejected for {user}. Try again."
+    ))))
+}
+
+/// Keyboard-interactive login, for servers (PAM, typically) that do not accept plain password
+/// authentication. Prompts that ask for a password get the password; others get an empty answer.
+async fn keyboard_interactive(handle: &mut Handle<Verifier>, user: &str, password: &str) -> Result<bool, String> {
+    let mut response = handle
+        .authenticate_keyboard_interactive_start(user, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    // A handful of rounds is plenty; a server that keeps asking is not going to accept us.
+    for _ in 0..5 {
+        match response {
+            KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                let answers = prompts
+                    .iter()
+                    .map(|p| {
+                        if p.prompt.to_ascii_lowercase().contains("password") {
+                            password.to_string()
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .collect();
+                response = handle
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// RSA keys need a signature hash the server supports. Other key types do not use one.

@@ -590,6 +590,15 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         Mode::SshInput(buf) => {
             format!(" SSH to (user@host[:port]): {buf}_   (Enter = connect, Esc = cancel)")
         }
+        Mode::SshPassword { target, buf, note } => {
+            // Only asterisks are shown, one per character typed.
+            let stars = "*".repeat(buf.chars().count());
+            let note = note.as_deref().map(|n| format!("{n}  ")).unwrap_or_default();
+            format!(
+                " {note}Password for {}: {stars}_   (Enter = connect, Esc = cancel)",
+                target.label()
+            )
+        }
         Mode::Normal => {
             let secs = app.interval.as_secs();
             let help = match app.view {
