@@ -5,11 +5,14 @@ mod disk;
 mod gpu;
 mod mem;
 mod net;
+mod nvd;
 mod procs;
+mod security;
 mod snapshot;
 mod sockets;
 mod ssh;
 mod ui;
+mod weblog;
 
 use std::io;
 use std::process::ExitCode;

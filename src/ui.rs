@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Sparkline, Table, Wrap};
 
-use crate::app::{App, Mode, View, MENU, SHELL_PANEL_ROWS};
+use crate::app::{App, Mode, ScanState, View, MENU, SHELL_PANEL_ROWS};
 use crate::detail::ProcDetail;
 use crate::cpu::CpuSnapshot;
 use crate::disk::MountUsage;
@@ -12,7 +12,9 @@ use crate::gpu::GpuInfo;
 use crate::mem::MemInfo;
 use crate::net::NetSampler;
 use crate::procs::ProcInfo;
-use crate::sockets::{Direction, Socket, WebSummary};
+use crate::security::{self, Finding, Report, Severity};
+use crate::sockets::{Direction, Socket};
+use crate::weblog::ServerClients;
 
 const BAR_FILL: char = '█';
 const BAR_EMPTY: char = '░';
@@ -38,6 +40,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         View::Dashboard => draw_dashboard(frame, main, app),
         View::Processes => draw_processes(frame, main, app),
         View::Network => draw_sockets_view(frame, main, app),
+        View::Security => draw_security_view(frame, main, app),
         View::Detail => draw_detail(frame, main, app),
     }
     if let Some(shell_area) = shell_area {
@@ -192,12 +195,9 @@ fn draw_dashboard(frame: &mut Frame, body: Rect, app: &mut App) {
     let cpu_rows = cpu_content_rows(&app.cpu);
     let top_height = (cpu_rows as u16 + 6).clamp(10, (body.height / 2).max(10));
 
-    // The web-server panel only takes a row when nginx or Apache runs here.
-    let web_height = if app.web.is_some() { WEB_PANEL_ROWS } else { 0 };
-    let [top, middle, web, bottom] = Layout::vertical([
+    let [top, middle, bottom] = Layout::vertical([
         Constraint::Length(top_height),
         Constraint::Length(10),
-        Constraint::Length(web_height),
         Constraint::Fill(1),
     ])
     .areas(body);
@@ -217,57 +217,66 @@ fn draw_dashboard(frame: &mut Frame, body: Rect, app: &mut App) {
     draw_network(frame, net_area, &app.net);
     draw_disks(frame, disk_area, &app.mounts);
 
-    if let Some(summary) = &app.web {
-        draw_web_panel(frame, web, summary);
-    }
-
     draw_processes(frame, bottom, app);
 }
 
 /// Rows the web-server panel takes: border, header, and up to five clients.
 const WEB_PANEL_ROWS: u16 = 8;
 
-/// Who is connected to the nginx or Apache on this machine, busiest clients first.
-fn draw_web_panel(frame: &mut Frame, area: Rect, web: &WebSummary) {
-    let title = format!(
-        " Web server: {} — {} connection{} from {} client{} ",
-        web.servers.join(", "),
-        web.connections,
-        if web.connections == 1 { "" } else { "s" },
-        web.clients.len(),
-        if web.clients.len() == 1 { "" } else { "s" },
-    );
+/// One column per web server: its busiest client addresses, with live connections first.
+fn draw_web_panel(frame: &mut Frame, area: Rect, servers: &[ServerClients]) {
+    let columns = Layout::horizontal(vec![Constraint::Fill(1); servers.len()]).split(area);
+    for (server, column) in servers.iter().zip(columns.iter()) {
+        draw_server_clients(frame, *column, server);
+    }
+}
+
+fn draw_server_clients(frame: &mut Frame, area: Rect, server: &ServerClients) {
+    let title = if server.log_paths.is_empty() {
+        format!(" {} — no readable access log ", server.server)
+    } else {
+        format!(
+            " {} — {} requests in log · {} live connection{} ",
+            server.server,
+            server.requests,
+            server.connections,
+            if server.connections == 1 { "" } else { "s" },
+        )
+    };
     let block = Block::bordered().title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if web.clients.is_empty() {
-        frame.render_widget(Paragraph::new("no incoming connections right now"), inner);
+    if server.clients.is_empty() {
+        let note = if server.log_paths.is_empty() {
+            "run as root to read this server's access log"
+        } else {
+            "no requests in the log window"
+        };
+        frame.render_widget(Paragraph::new(note), inner);
         return;
     }
 
-    let header = Row::new(["CLIENT", "CONNS", "PORTS", "SENT", "RECEIVED"])
+    let header = Row::new(["CONNS", "CLIENT", "REQS", "%"])
         .style(Style::default().add_modifier(Modifier::BOLD));
-    let rows: Vec<Row> = web
+    let total = server.requests.max(1) as f64;
+    let rows: Vec<Row> = server
         .clients
         .iter()
-        .take(5)
         .map(|c| {
             Row::new([
-                c.ip.clone(),
                 c.connections.to_string(),
-                c.ports.join(","),
-                fmt_bytes(c.bytes_sent as f64),
-                fmt_bytes(c.bytes_received as f64),
+                c.ip.clone(),
+                c.requests.to_string(),
+                format!("{:.1}", c.requests as f64 * 100.0 / total),
             ])
         })
         .collect();
     let widths = [
-        Constraint::Min(30),
-        Constraint::Length(7),
-        Constraint::Length(12),
-        Constraint::Length(12),
-        Constraint::Length(12),
+        Constraint::Length(6),
+        Constraint::Min(16),
+        Constraint::Length(8),
+        Constraint::Length(6),
     ];
     frame.render_widget(Table::new(rows, widths).header(header), inner);
 }
@@ -515,8 +524,18 @@ fn draw_disks(frame: &mut Frame, area: Rect, mounts: &[MountUsage]) {
 /// owner and, for TCP, the bytes sent and received since the connection opened.
 fn draw_sockets_view(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows_needed = app.net.ifaces.len().max(1) as u16 + 2;
-    let [traffic, table_area] =
-        Layout::vertical([Constraint::Length(rows_needed.min(12)), Constraint::Fill(1)]).areas(area);
+    // The web-server panel sits between the traffic and the socket list, when nginx or Apache
+    // runs here.
+    let web_height = if app.web.is_empty() { 0 } else { WEB_PANEL_ROWS };
+    let [traffic, web, table_area] = Layout::vertical([
+        Constraint::Length(rows_needed.min(12)),
+        Constraint::Length(web_height),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    if !app.web.is_empty() {
+        draw_web_panel(frame, web, &app.web);
+    }
 
     let block = Block::bordered().title(" Traffic (live) ");
     let inner = block.inner(traffic);
@@ -722,6 +741,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         Mode::Normal if app.shell.as_ref().is_some_and(|s| s.focused) => {
             " Keys go to the remote shell   Ctrl+] leave terminal".to_string()
         }
+        Mode::ConfirmQuit => " Quit mtop?   y = yes   n = no".to_string(),
         Mode::Menu(_) => " M menu: ↑↓ choose  Enter run  Esc close".to_string(),
         Mode::SshInput(buf) => {
             format!(" SSH to (user@host[:port]): {buf}_   (Enter = connect, Esc = cancel)")
@@ -739,16 +759,19 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
             let secs = app.interval.as_secs();
             let help = match app.view {
                 View::Dashboard => format!(
-                    " q quit  M menu  P processes  N network  S ssh  t refresh ({secs}s)  c/r/i/n sort  ↑↓ select"
+                    " q quit  M menu  P processes  N network  C security  S ssh  t refresh ({secs}s)  c/r/i/n sort  ↑↓ select"
+                ),
+                View::Security => format!(
+                    " b back  R rescan  t refresh ({secs}s)  q quit"
                 ),
                 View::Network => format!(
-                    " Esc back  N back  ↑↓ PgUp PgDn Home End scroll  t refresh ({secs}s)  q quit"
+                    " b back  N back  ↑↓ PgUp PgDn Home End scroll  t refresh ({secs}s)  q quit"
                 ),
                 View::Processes => format!(
-                    " Esc back  M menu  Enter details  S ssh  t refresh ({secs}s)  c/r/i/n sort  ↑↓ PgUp PgDn Home End select  q quit"
+                    " b back  M menu  Enter details  S ssh  t refresh ({secs}s)  c/r/i/n sort  ↑↓ PgUp PgDn Home End select  q quit"
                 ),
                 View::Detail => format!(
-                    " Esc back  r reload journal  t refresh ({secs}s)  q quit"
+                    " b back  r reload journal  t refresh ({secs}s)  q quit"
                 ),
             };
             let help = if app.remote.is_some() { format!("{help}  D disconnect") } else { help };
@@ -828,4 +851,277 @@ fn fmt_bytes(bytes: f64) -> String {
 
 fn fmt_rate(bytes_per_sec: f64) -> String {
     format!("{}/s", fmt_bytes(bytes_per_sec))
+}
+
+// ---------------------------------------------------------------------------- Security
+
+/// The security view: findings on top, then ports, certificates, logins and patches.
+fn draw_security_view(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(report) = &app.security else {
+        let message = match &app.scan {
+            ScanState::Failed(e) => format!("Security scan failed: {e}\nPress R to try again."),
+            _ => "Scanning … nmap runs all of its scan types and vulnerability checks; this takes several minutes.".to_string(),
+        };
+        let block = Block::bordered().title(" Security scan ");
+        frame.render_widget(Paragraph::new(message).block(block), area);
+        return;
+    };
+
+    let mut findings: Vec<Finding> = report.findings.clone();
+    findings.extend(security::cve_findings(&report.software, &app.nvd_cache));
+    findings.sort_by_key(|f| f.severity);
+
+    let [top, grid] = Layout::vertical([Constraint::Length(9), Constraint::Fill(1)]).areas(area);
+    draw_findings(frame, top, &findings, &app.scan);
+
+    let [left, right] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(grid);
+    let [ports, logins] = Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(left);
+    let [certs, patches, cves] = Layout::vertical([
+        Constraint::Percentage(30),
+        Constraint::Percentage(25),
+        Constraint::Percentage(45),
+    ])
+    .areas(right);
+    draw_ports_panel(frame, ports, report);
+    draw_logins_panel(frame, logins, report);
+    draw_certs_panel(frame, certs, report);
+    draw_patches_panel(frame, patches, report);
+    draw_cve_panel(frame, cves, app, report);
+}
+
+fn severity_style(s: Severity) -> Style {
+    match s {
+        Severity::Critical => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        Severity::High => Style::default().fg(Color::LightRed),
+        Severity::Medium => Style::default().fg(Color::Yellow),
+        Severity::Low => Style::default().fg(Color::Blue),
+        Severity::Info => Style::default().fg(Color::DarkGray),
+    }
+}
+
+fn draw_findings(frame: &mut Frame, area: Rect, findings: &[Finding], scan: &ScanState) {
+    let count = |s: Severity| findings.iter().filter(|f| f.severity == s).count();
+    let mut title = format!(
+        " Findings — {} critical · {} high · {} medium · {} low ",
+        count(Severity::Critical),
+        count(Severity::High),
+        count(Severity::Medium),
+        count(Severity::Low),
+    );
+    if *scan == ScanState::Running {
+        title.push_str("· rescanning … ");
+    }
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let max = inner.height as usize;
+    let mut lines: Vec<Line> = findings
+        .iter()
+        .take(max)
+        .map(|f| {
+            Line::from(vec![
+                Span::styled(format!("{:<9}", f.severity.label()), severity_style(f.severity)),
+                Span::raw(format!("{:<17}", f.area)),
+                Span::raw(f.text.clone()),
+            ])
+        })
+        .collect();
+    if findings.is_empty() {
+        lines.push(Line::from("no problems found by this scan"));
+    } else if findings.len() > max {
+        lines.pop();
+        lines.push(Line::from(format!("… and {} more", findings.len() - max + 1)));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_ports_panel(frame: &mut Frame, area: Rect, report: &Report) {
+    let exposed = report.ports.iter().filter(|p| p.exposed).count();
+    let nmap = &report.nmap;
+    let scanner = if nmap.installed {
+        format!(" · nmap: {} scans, {} open", nmap.scans_run, nmap.open_ports)
+    } else {
+        " · nmap not installed".to_string()
+    };
+    let block = Block::bordered().title(format!(
+        " Open ports — {} listening, {} exposed{} ",
+        report.ports.len(),
+        exposed,
+        scanner
+    ));
+    let header = Row::new(["PROTO", "ADDRESS", "PROCESS", "BANNER", "RISK"])
+        .style(Style::default().add_modifier(Modifier::BOLD));
+    let rows: Vec<Row> = report
+        .ports
+        .iter()
+        .map(|p| {
+            Row::new([
+                p.proto.clone(),
+                p.address.clone(),
+                p.process.clone(),
+                p.banner.clone(),
+                p.risk.unwrap_or("").to_string(),
+            ])
+            .style(if p.risk.is_some() { severity_style(Severity::High) } else { Style::default() })
+        })
+        .collect();
+    let widths = [
+        Constraint::Length(5),
+        Constraint::Length(22),
+        Constraint::Length(16),
+        Constraint::Min(12),
+        Constraint::Length(30),
+    ];
+    frame.render_widget(Table::new(rows, widths).header(header).block(block), area);
+}
+
+fn draw_certs_panel(frame: &mut Frame, area: Rect, report: &Report) {
+    let block = Block::bordered().title(" Certificates ");
+    if report.certs.is_empty() {
+        frame.render_widget(Paragraph::new("no TLS services found on the usual ports").block(block), area);
+        return;
+    }
+    let header = Row::new(["PORT", "SUBJECT", "EXPIRES", "PROTO", "NOTE"])
+        .style(Style::default().add_modifier(Modifier::BOLD));
+    let rows: Vec<Row> = report
+        .certs
+        .iter()
+        .map(|c| {
+            let (expires, style) = match c.days_left {
+                Some(d) if d < 0 => (format!("expired {}d", -d), severity_style(Severity::Critical)),
+                Some(d) if d <= 30 => (format!("{d} days"), severity_style(Severity::High)),
+                Some(d) => (format!("{d} days"), Style::default()),
+                None => ("unknown".into(), Style::default()),
+            };
+            let note = if c.self_signed { "self-signed".to_string() } else { format!("by {}", c.issuer) };
+            Row::new([c.port.clone(), c.subject.clone(), expires, c.protocol.clone(), note])
+                .style(style)
+        })
+        .collect();
+    let widths = [
+        Constraint::Length(6),
+        Constraint::Min(16),
+        Constraint::Length(12),
+        Constraint::Length(9),
+        Constraint::Length(12),
+    ];
+    frame.render_widget(Table::new(rows, widths).header(header).block(block), area);
+}
+
+fn draw_logins_panel(frame: &mut Frame, area: Rect, report: &Report) {
+    let block = Block::bordered().title(" Logins (last 24 hours) ");
+    let logins = &report.logins;
+    let mut lines: Vec<Line> = Vec::new();
+    if let Some(last) = logins.recent.first() {
+        lines.push(Line::from(format!("Last: {last}")));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("Successful: {}", logins.accepted.len()),
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    for (user, ip) in logins.accepted.iter().rev().take(4) {
+        lines.push(Line::from(format!("  {user:<12} from {ip}")));
+    }
+    lines.push(Line::from(Span::styled(
+        "Failed, by source address:",
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    if logins.failed_by_ip.is_empty() {
+        lines.push(Line::from("  none"));
+    }
+    for (ip, n) in logins.failed_by_ip.iter().take(4) {
+        lines.push(Line::from(format!("  {ip:<18} {n}")));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_patches_panel(frame: &mut Frame, area: Rect, report: &Report) {
+    let p = &report.patches;
+    let block = Block::bordered().title(format!(
+        " Security updates — {} critical · {} important ",
+        p.critical, p.important
+    ));
+    let mut lines: Vec<Line> = Vec::new();
+    if p.items.is_empty() {
+        lines.push(Line::from("no security updates in the package manager's cache"));
+        lines.push(Line::from(Span::styled(
+            "(the cache is not refreshed by the scan; run dnf makecache to update it)",
+            severity_style(Severity::Info),
+        )));
+    }
+    for (id, severity, pkg) in p.items.iter().take(6) {
+        let style = match severity.as_str() {
+            "Critical" => severity_style(Severity::Critical),
+            "Important" => severity_style(Severity::High),
+            _ => Style::default(),
+        };
+        lines.push(Line::from(Span::styled(format!("{id:<16} {severity:<10} {pkg}"), style)));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The severity a CVSS base score falls in.
+fn severity_for_score(score: f64) -> Severity {
+    if score >= 9.0 {
+        Severity::Critical
+    } else if score >= 7.0 {
+        Severity::High
+    } else if score >= 4.0 {
+        Severity::Medium
+    } else {
+        Severity::Low
+    }
+}
+
+/// The NVD panel: for each product found by the scan, its CVE count and the worst few.
+fn draw_cve_panel(frame: &mut Frame, area: Rect, app: &App, report: &Report) {
+    let block = Block::bordered().title(if app.nvd_busy() {
+        " Known vulnerabilities (NVD) — looking up … "
+    } else {
+        " Known vulnerabilities (NVD) "
+    });
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if report.software.is_empty() {
+        let note = if report.nmap.installed {
+            "no service versions were identified, so nothing was looked up"
+        } else {
+            "needs nmap (service versions come from nmap -sV)"
+        };
+        frame.render_widget(Paragraph::new(note), inner);
+        return;
+    }
+
+    let width = inner.width as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    for sw in &report.software {
+        let head = format!("{} (port {})", sw.query, sw.port);
+        if let Some(lookup) = app.nvd_cache.get(&sw.query) {
+            lines.push(Line::from(Span::styled(
+                format!("{head}: {} CVEs", lookup.total),
+                Style::default().add_modifier(Modifier::BOLD),
+            )));
+            for c in lookup.cves.iter().take(2) {
+                let score = c.score.map(|s| format!("{s:.1}")).unwrap_or_else(|| "-".into());
+                let style = c.score.map(|s| severity_style(severity_for_score(s))).unwrap_or_default();
+                let room = width.saturating_sub(31);
+                let summary: String = c.summary.chars().take(room).collect();
+                lines.push(Line::from(Span::styled(
+                    format!("  {:<16} {:>4} {:<8} {summary}", c.id, score, c.severity),
+                    style,
+                )));
+            }
+        } else if let Some(e) = app.nvd_errors.get(&sw.query) {
+            lines.push(Line::from(format!("{head}: lookup failed ({e})")));
+        } else {
+            lines.push(Line::from(format!("{head}: waiting for NVD")));
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        "Keyword matches: not every CVE affects this exact version.",
+        severity_style(Severity::Info),
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
 }

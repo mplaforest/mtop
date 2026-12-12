@@ -16,6 +16,7 @@ use russh::keys::{self, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{Channel, ChannelMsg, Disconnect};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::security::SCAN_SCRIPT;
 use crate::snapshot::{Snapshot, REMOTE_SCRIPT};
 
 /// Where to connect. Written on the command line as `user@host` or `user@host:port`.
@@ -72,6 +73,8 @@ pub enum Cmd {
     OpenShell { cols: u16, rows: u16 },
     /// Input or resize for the open shell.
     Shell(ShellCmd),
+    /// Run the security scan. Its output comes back on `RemoteLink::security`.
+    Security,
 }
 
 /// Actions for the open interactive shell.
@@ -92,6 +95,8 @@ pub struct RemoteLink {
     requests: tokio::sync::mpsc::UnboundedSender<Cmd>,
     pub results: std_mpsc::Receiver<Result<Snapshot, String>>,
     pub shell_events: std_mpsc::Receiver<ShellEvent>,
+    /// Raw output of the security scan, once it has finished.
+    pub security: std_mpsc::Receiver<Result<String, String>>,
 }
 
 impl RemoteLink {
@@ -136,6 +141,7 @@ pub fn connect(target: Target, password: Option<String>) -> Result<RemoteLink, C
     let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
     let (res_tx, res_rx) = std_mpsc::channel::<Result<Snapshot, String>>();
     let (shell_tx, shell_rx) = std_mpsc::channel::<ShellEvent>();
+    let (sec_tx, sec_rx) = std_mpsc::channel::<Result<String, String>>();
 
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -191,6 +197,20 @@ pub fn connect(target: Target, password: Option<String>) -> Result<RemoteLink, C
                             }
                         }
                     }
+                    Cmd::Security => {
+                        // Runs on its own channel, so snapshots keep flowing during the scan.
+                        let result = match handle.channel_open_session().await {
+                            Ok(channel) => {
+                                let tx = sec_tx.clone();
+                                tokio::spawn(async move {
+                                    let _ = tx.send(exec_channel(channel, SCAN_SCRIPT).await);
+                                });
+                                continue;
+                            }
+                            Err(e) => Err(format!("could not start scan: {e}")),
+                        };
+                        let _ = sec_tx.send(result);
+                    }
                     Cmd::Shell(shell_cmd) => {
                         if let Some(tx) = &shell_input {
                             if tx.send(shell_cmd).is_err() {
@@ -212,6 +232,7 @@ pub fn connect(target: Target, password: Option<String>) -> Result<RemoteLink, C
             requests: req_tx,
             results: res_rx,
             shell_events: shell_rx,
+            security: sec_rx,
         }),
         Ok(Err(e)) => Err(e),
         Err(_) => Err(ConnectError::Failed("connection thread stopped unexpectedly".into())),
@@ -465,10 +486,15 @@ async fn pump_shell(
 
 /// Runs the script on the remote host and returns its standard output.
 async fn run(handle: &mut Handle<Verifier>, script: &str) -> Result<String, String> {
-    let mut channel = handle
+    let channel = handle
         .channel_open_session()
         .await
         .map_err(|e| format!("connection lost ({e})"))?;
+    exec_channel(channel, script).await
+}
+
+/// Runs `script` on an open session channel and returns everything it printed.
+async fn exec_channel(mut channel: Channel<Msg>, script: &str) -> Result<String, String> {
     channel
         .exec(true, script)
         .await

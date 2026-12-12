@@ -10,6 +10,11 @@ use std::fs;
 use std::path::Path;
 
 use crate::gpu::{self, GpuInfo};
+use crate::weblog::LogText;
+
+/// How much of each access log is read: the most recent megabyte, roughly the last few
+/// thousand requests.
+const LOG_TAIL_BYTES: u64 = 1024 * 1024;
 
 /// Filesystem types worth showing. Pseudo filesystems (proc, sysfs, tmpfs, cgroup, overlay…)
 /// are excluded.
@@ -51,6 +56,8 @@ pub struct Snapshot {
     pub gpus: Vec<GpuInfo>,
     /// Raw output of `ss -H -tunapi`: every socket, with its owner and TCP byte counters.
     pub sockets: String,
+    /// The end of each nginx or Apache access log that could be read.
+    pub web_logs: Vec<LogText>,
 }
 
 impl Snapshot {
@@ -78,6 +85,7 @@ impl Snapshot {
             proc_stats,
             gpus: gpu::read_gpus(),
             sockets: local_sockets(),
+            web_logs: local_web_logs(),
         }
     }
 
@@ -103,6 +111,18 @@ impl Snapshot {
             proc_stats: get("procs").lines().map(str::to_string).collect(),
             gpus: gpu::parse_nvidia_smi(&get("gpu")),
             sockets: get("sockets"),
+            web_logs: sections
+                .iter()
+                .filter_map(|(key, text)| {
+                    // Logs arrive as "@@log <server> <path>" headers.
+                    let (server, path) = key.strip_prefix("log ")?.split_once(' ')?;
+                    Some(LogText {
+                        server: server.to_string(),
+                        path: path.to_string(),
+                        text: text.clone(),
+                    })
+                })
+                .collect(),
         }
     }
 }
@@ -138,6 +158,22 @@ done
 echo "@@procs"
 for d in /proc/[0-9]*; do cat "$d/stat" 2>/dev/null; done
 echo "@@sockets"; ss -H -tunapi 2>/dev/null
+for d in /proc/[0-9]*; do
+  c=$(cat "$d/comm" 2>/dev/null)
+  case "$c" in nginx|httpd|apache2)
+    for f in "$d"/fd/*; do
+      t=$(readlink "$f" 2>/dev/null)
+      case "$t" in /*access*) echo "$c|$t";; esac
+    done;;
+  esac
+done | sort -u | while IFS='|' read -r c p; do
+  echo "@@log $c $p"
+  if [ "$(stat -c %s "$p" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+    tail -c 1048576 "$p" | tail -n +2
+  else
+    cat "$p" 2>/dev/null
+  fi
+done
 echo "@@end"
 "#;
 
@@ -320,4 +356,61 @@ fn local_sockets() -> String {
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default()
+}
+
+/// The end of each access log that a running nginx or Apache has open. Found through
+/// /proc/<pid>/fd, so custom log locations work. Logs owned by another user are skipped
+/// unless this runs as root.
+fn local_web_logs() -> Vec<LogText> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let pid_dir = entry.path();
+        let Ok(comm) = fs::read_to_string(pid_dir.join("comm")) else {
+            continue;
+        };
+        let comm = comm.trim().to_string();
+        if !crate::sockets::WEB_SERVERS.contains(&comm.as_str()) {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(pid_dir.join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(target) = fs::read_link(fd.path()) else {
+                continue;
+            };
+            let is_access_log = target.is_absolute()
+                && target.file_name().is_some_and(|n| n.to_string_lossy().contains("access"));
+            if is_access_log {
+                found.push((comm.clone(), target.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+        .into_iter()
+        .filter_map(|(server, path)| {
+            let text = read_log_tail(&path)?;
+            Some(LogText { server, path, text })
+        })
+        .collect()
+}
+
+/// The last `LOG_TAIL_BYTES` of a file, starting at a whole line.
+fn read_log_tail(path: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(LOG_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if start > 0 {
+        // The first line was cut in the middle; drop it.
+        Some(text.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default())
+    } else {
+        Some(text)
+    }
 }

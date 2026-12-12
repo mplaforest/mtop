@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crate::cpu::{CpuSampler, CpuSnapshot};
@@ -13,17 +14,25 @@ use crate::gpu::GpuInfo;
 use crate::mem::{self, MemInfo};
 use crate::net::NetSampler;
 use crate::procs::{ProcInfo, ProcSampler};
-use crate::sockets::{self, Socket, WebSummary};
+use crate::nvd::{self, Lookup};
+use crate::security::{self, Report};
+use crate::sockets::{self, Socket};
+use crate::weblog::{self, ServerClients};
 use crate::snapshot::Snapshot;
 use crate::ssh::{self, Cmd, ConnectError, RemoteLink, ShellCmd, ShellEvent, Target};
 
 pub const DEFAULT_INTERVAL_SECS: u64 = 1;
 pub const MAX_INTERVAL_SECS: u64 = 3600;
 
+/// How many clients the web-server panel lists for each server.
+pub const WEB_TOP: usize = 5;
+
 /// What the keyboard is currently doing. Normal keys act on the current view; while setting
 /// the interval, digits go into a buffer instead.
 pub enum Mode {
     Normal,
+    /// Asking whether to quit after q; y or Enter quits, n or Esc goes back.
+    ConfirmQuit,
     SetInterval(String),
     /// Typing a `user@host[:port]` target to connect to.
     SshInput(String),
@@ -49,6 +58,7 @@ pub struct MenuEntry {
 pub const MENU: &[MenuEntry] = &[
     MenuEntry { label: "Processes", key: 'P', needs_remote: false },
     MenuEntry { label: "Network connections", key: 'N', needs_remote: false },
+    MenuEntry { label: "Security scan", key: 'C', needs_remote: false },
     MenuEntry { label: "Connect to a host (SSH)", key: 'S', needs_remote: false },
     MenuEntry { label: "Open terminal", key: 'T', needs_remote: true },
     MenuEntry { label: "Disconnect", key: 'D', needs_remote: true },
@@ -59,6 +69,14 @@ pub const MENU: &[MenuEntry] = &[
 pub enum Action {
     None,
     Quit,
+}
+
+/// Where the security scan stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanState {
+    Idle,
+    Running,
+    Failed(String),
 }
 
 /// Which screen is showing.
@@ -72,6 +90,8 @@ pub enum View {
     Detail,
     /// Listening and connected sockets, with traffic counters, full screen.
     Network,
+    /// Results of the security scan, in panels.
+    Security,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -140,8 +160,19 @@ pub struct App {
     pub table_state: TableState,
     /// Sockets from the last refresh, shown in the network view.
     pub sockets: Vec<Socket>,
-    /// Web server clients from the last refresh. `None` when no nginx or Apache runs here.
-    pub web: Option<WebSummary>,
+    /// Per-server client summaries from the last refresh. Empty when no nginx or Apache runs here.
+    pub web: Vec<ServerClients>,
+    /// The most recent security scan, if one has finished.
+    pub security: Option<Report>,
+    pub scan: ScanState,
+    /// Output of a scan running on this machine. Scans over SSH come back on the link instead.
+    scan_local: Option<Receiver<Result<String, String>>>,
+    /// NVD answers by product query, kept for the whole run so each product is looked up once.
+    pub nvd_cache: HashMap<String, Lookup>,
+    /// Queries NVD refused or could not answer, with the reason.
+    pub nvd_errors: HashMap<String, String>,
+    /// Lookups still running in the background.
+    nvd_pending: Option<Receiver<(String, Result<Lookup, String>)>>,
     /// Scroll position and highlighted row of the network view.
     pub socket_table: TableState,
     /// The process shown in the detail view, if any.
@@ -193,7 +224,13 @@ impl App {
             selected_pid: None,
             table_state: TableState::default(),
             sockets: Vec::new(),
-            web: None,
+            web: Vec::new(),
+            security: None,
+            scan: ScanState::Idle,
+            scan_local: None,
+            nvd_cache: HashMap::new(),
+            nvd_errors: HashMap::new(),
+            nvd_pending: None,
             socket_table: TableState::default(),
             detail: None,
             detail_logs: Ok(Vec::new()),
@@ -228,6 +265,8 @@ impl App {
     /// Applies any remote replies that have arrived. Never blocks.
     pub fn pump(&mut self) {
         self.pump_shell();
+        self.poll_scan();
+        self.poll_nvd();
 
         if let Some((target, rx)) = self.pending_connect.take() {
             match rx.try_recv() {
@@ -294,6 +333,9 @@ impl App {
         self.remote = link;
         self.shell = None;
         self.in_flight = false;
+        // A scan belongs to the machine it ran on; start over for the new one.
+        self.scan = ScanState::Idle;
+        self.scan_local = None;
         self.connection_error = None;
         self.cpu_sampler = CpuSampler::new();
         self.net = NetSampler::new();
@@ -447,7 +489,7 @@ impl App {
     /// Updates every panel from one snapshot, local or remote.
     fn apply(&mut self, snap: &Snapshot) {
         self.sockets = sockets::parse(&snap.sockets);
-        self.web = sockets::web_summary(&self.sockets);
+        self.web = weblog::summarize(&snap.web_logs, &self.sockets, WEB_TOP);
         self.cpu = self.cpu_sampler.sample(snap);
         self.gpus = snap.gpus.clone();
         self.mem = mem::parse(snap);
@@ -562,16 +604,148 @@ impl App {
         }
     }
 
+    /// Asks before quitting. The question is shown in the status line.
+    fn ask_quit(&mut self) -> Action {
+        self.mode = Mode::ConfirmQuit;
+        Action::None
+    }
+
     fn back(&mut self) {
         match self.view {
             View::Detail => {
                 self.detail = None;
                 self.view = View::Processes;
             }
-            View::Processes | View::Network => self.view = View::Dashboard,
+            View::Processes | View::Network | View::Security => self.view = View::Dashboard,
             View::Dashboard => {}
         }
         self.message = None;
+    }
+
+    /// Opens the security view and starts a scan, unless one is already running.
+    fn open_security(&mut self) {
+        self.message = None;
+        self.view = View::Security;
+        self.start_scan();
+    }
+
+    /// Starts the scan on the connected host, or on this machine. Results arrive in `poll_scan`.
+    fn start_scan(&mut self) {
+        if self.scan == ScanState::Running {
+            return;
+        }
+        if let Some(link) = &self.remote {
+            if link.send(Cmd::Security) {
+                self.scan = ScanState::Running;
+            } else {
+                self.scan = ScanState::Failed("the connection is gone".into());
+            }
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(security::SCAN_SCRIPT)
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .map_err(|e| format!("could not run scan: {e}"));
+            let _ = tx.send(result);
+        });
+        self.scan_local = Some(rx);
+        self.scan = ScanState::Running;
+    }
+
+    /// Picks up a finished scan, from this machine or from the connected host.
+    fn poll_scan(&mut self) {
+        if self.scan != ScanState::Running {
+            return;
+        }
+        let reply = if let Some(link) = &self.remote {
+            match link.security.try_recv() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("the connection is gone".into())),
+            }
+        } else if let Some(rx) = &self.scan_local {
+            match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("the scan stopped unexpectedly".into())),
+            }
+        } else {
+            None
+        };
+        if let Some(reply) = reply {
+            self.scan_local = None;
+            match reply {
+                Ok(text) => {
+                    self.security = Some(security::parse(&text));
+                    self.scan = ScanState::Idle;
+                    self.start_nvd_lookups();
+                }
+                Err(e) => self.scan = ScanState::Failed(e),
+            }
+        }
+    }
+
+    /// Looks up every product in the scan that is not already known, one request at a time and
+    /// spaced to stay within NVD's rate limit.
+    fn start_nvd_lookups(&mut self) {
+        let Some(report) = &self.security else { return };
+        let mut queries: Vec<String> = Vec::new();
+        for sw in &report.software {
+            if !self.nvd_cache.contains_key(&sw.query)
+                && !self.nvd_errors.contains_key(&sw.query)
+                && !queries.contains(&sw.query)
+            {
+                queries.push(sw.query.clone());
+            }
+        }
+        if queries.is_empty() || self.nvd_pending.is_some() {
+            return;
+        }
+        // Without a key NVD allows about 5 requests per 30 seconds; with one, 50.
+        let keyed = std::env::var("NVD_API_KEY").is_ok_and(|k| !k.is_empty());
+        let gap = Duration::from_millis(if keyed { 700 } else { 7000 });
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (i, query) in queries.into_iter().enumerate() {
+                if i > 0 {
+                    std::thread::sleep(gap);
+                }
+                let result = nvd::lookup(&query);
+                if tx.send((query, result)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.nvd_pending = Some(rx);
+    }
+
+    /// Whether NVD lookups are still running.
+    pub fn nvd_busy(&self) -> bool {
+        self.nvd_pending.is_some()
+    }
+
+    /// Stores lookups that have finished.
+    fn poll_nvd(&mut self) {
+        let Some(rx) = self.nvd_pending.take() else { return };
+        loop {
+            match rx.try_recv() {
+                Ok((query, Ok(lookup))) => {
+                    self.nvd_cache.insert(query, lookup);
+                }
+                Ok((query, Err(e))) => {
+                    self.nvd_errors.insert(query, e);
+                }
+                Err(TryRecvError::Empty) => {
+                    self.nvd_pending = Some(rx);
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
     }
 
     /// Opens the network view, with the first socket highlighted.
@@ -602,6 +776,15 @@ impl App {
         // Ctrl+C always quits, whatever mode we are in.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Action::Quit;
+        }
+
+        if matches!(self.mode, Mode::ConfirmQuit) {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => return Action::Quit,
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.mode = Mode::Normal,
+                _ => {}
+            }
+            return Action::None;
         }
 
         if let Mode::Menu(selected) = self.mode {
@@ -707,35 +890,46 @@ impl App {
 
         match self.view {
             View::Dashboard => match key.code {
-                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => return Action::Quit,
+                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => return self.ask_quit(),
                 KeyCode::Char('p') | KeyCode::Char('P') => {
                     self.message = None;
                     self.view = View::Processes;
                 }
                 KeyCode::Char('N') => self.open_network(),
+                KeyCode::Char('C') => self.open_security(),
                 _ => self.process_list_key(key.code),
             },
             View::Processes => match key.code {
-                KeyCode::Char('q') | KeyCode::Char('Q') => return Action::Quit,
-                KeyCode::Esc | KeyCode::Backspace => self.back(),
+                KeyCode::Char('q') | KeyCode::Char('Q') => return self.ask_quit(),
+                KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Esc | KeyCode::Backspace => self.back(),
                 KeyCode::Enter => self.open_detail(),
                 KeyCode::Char('N') => self.open_network(),
+                KeyCode::Char('C') => self.open_security(),
                 _ => self.process_list_key(key.code),
             },
             View::Network => match key.code {
-                KeyCode::Char('q') | KeyCode::Char('Q') => return Action::Quit,
-                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('N') => self.back(),
+                KeyCode::Char('q') | KeyCode::Char('Q') => return self.ask_quit(),
+                KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('N') => {
+                    self.back()
+                }
                 KeyCode::Up => self.move_socket(-1),
                 KeyCode::Down => self.move_socket(1),
                 KeyCode::PageUp => self.move_socket(-10),
                 KeyCode::PageDown => self.move_socket(10),
                 KeyCode::Home => self.socket_table.select(Some(0)),
                 KeyCode::End => self.socket_table.select(self.sockets.len().checked_sub(1)),
+                KeyCode::Char('C') => self.open_security(),
+                _ => {}
+            },
+            View::Security => match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') => return self.ask_quit(),
+                KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Esc | KeyCode::Backspace => self.back(),
+                KeyCode::Char('r') | KeyCode::Char('R') => self.start_scan(),
                 _ => {}
             },
             View::Detail => match key.code {
-                KeyCode::Char('q') | KeyCode::Char('Q') => return Action::Quit,
-                KeyCode::Esc | KeyCode::Backspace => self.back(),
+                KeyCode::Char('q') | KeyCode::Char('Q') => return self.ask_quit(),
+                KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Esc | KeyCode::Backspace => self.back(),
                 KeyCode::Char('r') | KeyCode::Char('R') => self.reload_logs(),
                 _ => {}
             },
