@@ -36,6 +36,10 @@ pub enum Mode {
     SetInterval(String),
     /// Typing a `user@host[:port]` target to connect to.
     SshInput(String),
+    /// Choosing a signal for a process: type 9 (KILL) or 15 (TERM), then Enter.
+    KillSignal { pid: u32, name: String, buf: String },
+    /// Typing a nice value (-20 to 19) for a process, then Enter.
+    Renice { pid: u32, name: String, buf: String },
     /// No key worked for `target`; typing its password. `buf` is shown as asterisks, and
     /// `note` explains why the prompt came back (for example, a rejected password).
     SshPassword {
@@ -175,6 +179,8 @@ pub struct App {
     nvd_pending: Option<Receiver<(String, Result<Lookup, String>)>>,
     /// Scroll position and highlighted row of the network view.
     pub socket_table: TableState,
+    /// A kill or renice running on the remote host: its label and the reply.
+    pending_action: Option<(String, Receiver<Result<String, String>>)>,
     /// The process shown in the detail view, if any.
     pub detail: Option<ProcDetail>,
     /// Journal lines for `detail`, or the reason they could not be read.
@@ -232,6 +238,7 @@ impl App {
             nvd_errors: HashMap::new(),
             nvd_pending: None,
             socket_table: TableState::default(),
+            pending_action: None,
             detail: None,
             detail_logs: Ok(Vec::new()),
             cpu_sampler: CpuSampler::new(),
@@ -267,6 +274,7 @@ impl App {
         self.pump_shell();
         self.poll_scan();
         self.poll_nvd();
+        self.poll_action();
 
         if let Some((target, rx)) = self.pending_connect.take() {
             match rx.try_recv() {
@@ -791,6 +799,44 @@ impl App {
             return self.on_menu_key(key, selected);
         }
 
+        if let Mode::KillSignal { pid, name, buf } = &mut self.mode {
+            let (pid, name) = (*pid, name.clone());
+            match key.code {
+                KeyCode::Char(c) if c.is_ascii_digit() && buf.len() < 2 => buf.push(c),
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Esc => self.mode = Mode::Normal,
+                KeyCode::Enter => {
+                    let choice = buf.clone();
+                    self.mode = Mode::Normal;
+                    self.send_signal(pid, &name, &choice);
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+
+        if let Mode::Renice { pid, name, buf } = &mut self.mode {
+            let (pid, name) = (*pid, name.clone());
+            match key.code {
+                KeyCode::Char(c) if (c.is_ascii_digit() || (c == '-' && buf.is_empty())) && buf.len() < 3 => {
+                    buf.push(c)
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Esc => self.mode = Mode::Normal,
+                KeyCode::Enter => {
+                    let value = buf.clone();
+                    self.mode = Mode::Normal;
+                    self.set_nice(pid, &name, &value);
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+
         if let Mode::SshInput(buf) = &mut self.mode {
             match key.code {
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && buf.len() < 255 => {
@@ -905,6 +951,8 @@ impl App {
                 KeyCode::Enter => self.open_detail(),
                 KeyCode::Char('N') => self.open_network(),
                 KeyCode::Char('C') => self.open_security(),
+                KeyCode::Char('k') | KeyCode::Char('K') => self.begin_kill(),
+                KeyCode::Char('r') => self.begin_renice(),
                 _ => self.process_list_key(key.code),
             },
             View::Network => match key.code {
@@ -951,7 +999,7 @@ impl App {
     fn process_list_key(&mut self, code: KeyCode) {
         match code {
             KeyCode::Char('c') | KeyCode::Char('C') => self.set_sort(SortKey::Cpu),
-            KeyCode::Char('r') | KeyCode::Char('R') => self.set_sort(SortKey::Mem),
+            KeyCode::Char('m') | KeyCode::Char('M') => self.set_sort(SortKey::Mem),
             KeyCode::Char('i') | KeyCode::Char('I') => self.set_sort(SortKey::Pid),
             KeyCode::Char('n') => self.set_sort(SortKey::Name),
             KeyCode::Up => self.move_selection(-1),
@@ -961,6 +1009,108 @@ impl App {
             KeyCode::Home => self.select_edge(false),
             KeyCode::End => self.select_edge(true),
             _ => {}
+        }
+    }
+
+    /// The selected process, as (pid, name), or a message saying why there is none.
+    fn selected_process(&mut self) -> Option<(u32, String)> {
+        let Some(pid) = self.selected_pid else {
+            self.message = Some("Select a process first".into());
+            return None;
+        };
+        if pid <= 1 {
+            self.message = Some("Refusing to change PID 1 (init)".into());
+            return None;
+        }
+        let name = self.procs.iter().find(|p| p.pid == pid).map(|p| p.name.clone()).unwrap_or_default();
+        Some((pid, name))
+    }
+
+    fn begin_kill(&mut self) {
+        if let Some((pid, name)) = self.selected_process() {
+            self.mode = Mode::KillSignal { pid, name, buf: String::new() };
+        }
+    }
+
+    fn begin_renice(&mut self) {
+        if let Some((pid, name)) = self.selected_process() {
+            self.mode = Mode::Renice { pid, name, buf: String::new() };
+        }
+    }
+
+    /// Sends SIGKILL (9) or SIGTERM (15) to a process, here or on the remote host.
+    fn send_signal(&mut self, pid: u32, name: &str, choice: &str) {
+        let (sig, label) = match choice {
+            "9" => (9, "KILL"),
+            "15" => (15, "TERM"),
+            _ => {
+                self.message = Some("Not sent: type 9 (KILL) or 15 (TERM)".into());
+                return;
+            }
+        };
+        let what = format!("SIG{label} to PID {pid} ({name})");
+        if self.remote.is_some() {
+            let script = format!(
+                "if out=$(kill -{sig} {pid} 2>&1); then echo 'sent'; else echo \"failed: $out\"; fi"
+            );
+            self.run_remote(what, script);
+            return;
+        }
+        // SAFETY: plain system call with integers from the process list.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
+        self.message = Some(if rc == 0 {
+            format!("Sent {what}")
+        } else {
+            format!("Not sent {what}: {}", std::io::Error::last_os_error())
+        });
+    }
+
+    /// Sets the nice value of a process, here or on the remote host. Values outside -20..=19
+    /// are refused before anything runs.
+    fn set_nice(&mut self, pid: u32, name: &str, value: &str) {
+        let nice: i32 = match value.parse() {
+            Ok(n) if (-20..=19).contains(&n) => n,
+            _ => {
+                self.message = Some("Not changed: enter a nice value from -20 to 19".into());
+                return;
+            }
+        };
+        let what = format!("nice {nice} for PID {pid} ({name})");
+        if self.remote.is_some() {
+            let script = format!(
+                "if out=$(renice -n {nice} -p {pid} 2>&1); then echo 'set'; else echo \"failed: $out\"; fi"
+            );
+            self.run_remote(what, script);
+            return;
+        }
+        // SAFETY: plain system call with integers from the process list.
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) };
+        self.message = Some(if rc == 0 {
+            format!("Set {what}")
+        } else {
+            format!("Not set {what}: {}", std::io::Error::last_os_error())
+        });
+    }
+
+    fn run_remote(&mut self, what: String, script: String) {
+        let Some(link) = &self.remote else { return };
+        let (tx, rx) = mpsc::channel();
+        if link.send(Cmd::Run { script, reply: tx }) {
+            self.pending_action = Some((what, rx));
+            self.message = Some("Sending to the remote host…".into());
+        } else {
+            self.message = Some("Not sent: the connection is closed".into());
+        }
+    }
+
+    /// Shows the reply to a remote kill or renice when it arrives.
+    fn poll_action(&mut self) {
+        let Some((what, rx)) = self.pending_action.take() else { return };
+        match rx.try_recv() {
+            Ok(Ok(text)) => self.message = Some(format!("{what}: {}", text.trim())),
+            Ok(Err(e)) => self.message = Some(format!("{what}: {e}")),
+            Err(TryRecvError::Empty) => self.pending_action = Some((what, rx)),
+            Err(TryRecvError::Disconnected) => self.message = Some(format!("{what}: connection lost")),
         }
     }
 

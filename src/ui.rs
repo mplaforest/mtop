@@ -738,6 +738,12 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         Mode::SetInterval(buf) => {
             format!(" Refresh interval in seconds: {buf}_   (Enter = set, Esc = cancel)")
         }
+        Mode::KillSignal { pid, name, buf } => format!(
+            " Kill {name} (PID {pid}): type 9 = KILL (force) or 15 = TERM (polite): {buf}_   (Enter = send, Esc = cancel)"
+        ),
+        Mode::Renice { pid, name, buf } => format!(
+            " Renice {name} (PID {pid}), -20 = highest priority to 19 = lowest: {buf}_   (Enter = apply, Esc = cancel)"
+        ),
         Mode::Normal if app.shell.as_ref().is_some_and(|s| s.focused) => {
             " Keys go to the remote shell   Ctrl+] leave terminal".to_string()
         }
@@ -759,7 +765,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
             let secs = app.interval.as_secs();
             let help = match app.view {
                 View::Dashboard => format!(
-                    " q quit  M menu  P processes  N network  C security  S ssh  t refresh ({secs}s)  c/r/i/n sort  ↑↓ select"
+                    " q quit  M menu  P processes  N network  C security  S ssh  t refresh ({secs}s)  c/m/i/n sort  ↑↓ select"
                 ),
                 View::Security => format!(
                     " b back  R rescan  t refresh ({secs}s)  q quit"
@@ -768,7 +774,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
                     " b back  N back  ↑↓ PgUp PgDn Home End scroll  t refresh ({secs}s)  q quit"
                 ),
                 View::Processes => format!(
-                    " b back  M menu  Enter details  S ssh  t refresh ({secs}s)  c/r/i/n sort  ↑↓ PgUp PgDn Home End select  q quit"
+                    " b back  M menu  Enter details  k kill  r renice  S ssh  t refresh ({secs}s)  c/m/i/n sort  ↑↓ PgUp PgDn Home End select  q quit"
                 ),
                 View::Detail => format!(
                     " b back  r reload journal  t refresh ({secs}s)  q quit"

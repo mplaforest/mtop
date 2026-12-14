@@ -75,6 +75,11 @@ pub enum Cmd {
     Shell(ShellCmd),
     /// Run the security scan. Its output comes back on `RemoteLink::security`.
     Security,
+    /// Run a short command (kill or renice) and send its output back on `reply`.
+    Run {
+        script: String,
+        reply: std_mpsc::Sender<Result<String, String>>,
+    },
 }
 
 /// Actions for the open interactive shell.
@@ -211,6 +216,16 @@ pub fn connect(target: Target, password: Option<String>) -> Result<RemoteLink, C
                         };
                         let _ = sec_tx.send(result);
                     }
+                    Cmd::Run { script, reply } => match handle.channel_open_session().await {
+                        Ok(channel) => {
+                            tokio::spawn(async move {
+                                let _ = reply.send(exec_channel(channel, &script).await);
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(format!("could not run command: {e}")));
+                        }
+                    },
                     Cmd::Shell(shell_cmd) => {
                         if let Some(tx) = &shell_input {
                             if tx.send(shell_cmd).is_err() {
