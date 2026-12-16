@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Sparkline, Table, Wrap};
 
-use crate::app::{App, Mode, ScanState, View, MENU, SHELL_PANEL_ROWS};
+use crate::app::{App, Mode, ScanState, SortKey, View, MENU, SHELL_PANEL_ROWS};
 use crate::detail::ProcDetail;
 use crate::cpu::CpuSnapshot;
 use crate::disk::MountUsage;
@@ -92,7 +92,8 @@ fn local_time(format: &str) -> String {
 /// greyed out when there isn't one.
 fn draw_menu(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
     let width = 42u16.min(area.width);
-    let height = (MENU.len() as u16 + 4).min(area.height);
+    // Entries, a blank line, the sort key help (heading, four keys, hint), a blank and the footer.
+    let height = (MENU.len() as u16 + 11).min(area.height);
     let popup = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
         y: area.y + area.height.saturating_sub(height) / 2,
@@ -118,6 +119,20 @@ fn draw_menu(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
             Line::styled(format!(" {}  {}", entry.key, entry.label), style)
         })
         .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::styled(" Sort the process list", Style::default().add_modifier(Modifier::BOLD)));
+    for (key, text) in [
+        ("c", "by CPU use"),
+        ("m", "by memory use"),
+        ("i", "by PID"),
+        ("n", "by name"),
+    ] {
+        lines.push(Line::from(format!(" {key}  {text}")));
+    }
+    lines.push(Line::styled(
+        " Same key again reverses the order",
+        Style::default().fg(Color::DarkGray),
+    ));
     lines.push(Line::from(""));
     lines.push(Line::styled(
         " ↑↓ choose  Enter run  Esc close",
@@ -288,8 +303,8 @@ fn cpu_columns(cores: usize) -> usize {
 }
 
 fn cpu_content_rows(cpu: &CpuSnapshot) -> usize {
-    // Model, load, freq/temp, blank, then one row per core line.
-    4 + cpu.cores.len().div_ceil(cpu_columns(cpu.cores.len())).max(1)
+    // Model, load average, busy, freq/temp, blank, then one row per core line.
+    5 + cpu.cores.len().div_ceil(cpu_columns(cpu.cores.len())).max(1)
 }
 
 fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuSnapshot, host: Option<&str>) {
@@ -311,7 +326,12 @@ fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuSnapshot, host: Option<&str>
         cpu.model.clone(),
         Style::default().add_modifier(Modifier::BOLD),
     )));
-    lines.push(labeled_bar("Load ", cpu.overall, bar_full));
+    let load = match cpu.load_avg {
+        Some([one, five, fifteen]) => format!("Load avg {one:.2}  {five:.2}  {fifteen:.2}  (1 / 5 / 15 min)"),
+        None => "Load avg n/a".to_string(),
+    };
+    lines.push(Line::from(load));
+    lines.push(labeled_bar("Busy ", cpu.overall, bar_full));
 
     let freq = cpu.avg_mhz.map(|m| format!("{m} MHz")).unwrap_or_else(|| "n/a".into());
     let temp = cpu.temp_c.map(|t| format!("{t:.0}°C")).unwrap_or_else(|| "n/a".into());
@@ -622,10 +642,26 @@ fn draw_processes(frame: &mut Frame, area: Rect, app: &mut App) {
             arrow
         )),
     ]);
-    let header = Row::new(["PID", "NAME", "S", "THR", "CPU%", "MEM%", "RSS"])
-        .style(Style::default().add_modifier(Modifier::BOLD));
+    // The column being sorted by is shown in purple: its header cell and every value in it.
+    let sorted = sort_column(app.sort_key);
+    let header_cells = ["PID", "NAME", "S", "THR", "CPU%", "MEM%", "RSS"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| {
+            if i == sorted {
+                Cell::from(text).style(
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(SORT_PURPLE)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Cell::from(text)
+            }
+        });
+    let header = Row::new(header_cells).style(Style::default().add_modifier(Modifier::BOLD));
 
-    let rows: Vec<Row> = app.procs.iter().map(proc_row).collect();
+    let rows: Vec<Row> = app.procs.iter().map(|p| proc_row(p, sorted)).collect();
     let widths = [
         Constraint::Length(8),
         Constraint::Min(16),
@@ -717,9 +753,22 @@ fn journal_paragraph(app: &App, height: usize) -> Paragraph<'static> {
     }
 }
 
-fn proc_row(p: &ProcInfo) -> Row<'static> {
+/// Purple used for the column the process list is sorted by.
+const SORT_PURPLE: Color = Color::Rgb(150, 80, 220);
+
+/// Index of the process-table column that a sort key orders by.
+fn sort_column(key: SortKey) -> usize {
+    match key {
+        SortKey::Pid => 0,
+        SortKey::Name => 1,
+        SortKey::Cpu => 4,
+        SortKey::Mem => 5,
+    }
+}
+
+fn proc_row(p: &ProcInfo, sorted: usize) -> Row<'static> {
     let cpu_style = Style::default().fg(pct_color(p.cpu_pct));
-    Row::new(vec![
+    let cells = vec![
         Cell::from(p.pid.to_string()),
         Cell::from(p.name.clone()),
         Cell::from(p.state.to_string()),
@@ -727,7 +776,14 @@ fn proc_row(p: &ProcInfo) -> Row<'static> {
         Cell::from(format!("{:.1}", p.cpu_pct)).style(cpu_style),
         Cell::from(format!("{:.1}", p.mem_pct)),
         Cell::from(fmt_kib(p.rss_kib)),
-    ])
+    ];
+    // Colour the sorted column purple; the CPU column keeps its load colour otherwise.
+    let cells: Vec<Cell> = cells
+        .into_iter()
+        .enumerate()
+        .map(|(i, cell)| if i == sorted { cell.style(Style::default().fg(SORT_PURPLE)) } else { cell })
+        .collect();
+    Row::new(cells)
 }
 
 // ---------------------------------------------------------------------------- Status bar
@@ -777,7 +833,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
                     " b back  M menu  Enter details  k kill  r renice  S ssh  t refresh ({secs}s)  c/m/i/n sort  ↑↓ PgUp PgDn Home End select  q quit"
                 ),
                 View::Detail => format!(
-                    " b back  r reload journal  t refresh ({secs}s)  q quit"
+                    " b back  k kill  r renice  j reload journal  t refresh ({secs}s)  q quit"
                 ),
             };
             let help = if app.remote.is_some() { format!("{help}  D disconnect") } else { help };

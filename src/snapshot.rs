@@ -46,6 +46,8 @@ pub struct Snapshot {
     /// Raw /proc/diskstats.
     pub diskstats: String,
     pub cpu_model: String,
+    /// Raw /proc/loadavg: the 1, 5 and 15 minute load averages.
+    pub loadavg: String,
     /// Current frequency of each logical CPU, in kHz, when cpufreq is available.
     pub cpu_freq_khz: Vec<u64>,
     /// CPU package temperature in °C, when a known hwmon sensor exists.
@@ -79,6 +81,7 @@ impl Snapshot {
             netdev: read(Path::new("/proc/net/dev")),
             diskstats: read(Path::new("/proc/diskstats")),
             cpu_model: local_cpu_model(),
+            loadavg: read(Path::new("/proc/loadavg")),
             cpu_freq_khz: local_cpu_freqs(),
             temp_c: local_package_temperature(),
             mounts: local_mounts(),
@@ -102,6 +105,7 @@ impl Snapshot {
             netdev: get("netdev"),
             diskstats: get("diskstats"),
             cpu_model: get("cpumodel").trim().to_string(),
+            loadavg: get("loadavg"),
             cpu_freq_khz: get("cpufreq")
                 .lines()
                 .filter_map(|l| l.trim().parse().ok())
@@ -135,6 +139,7 @@ echo "@@stat"; cat /proc/stat 2>/dev/null
 echo "@@meminfo"; cat /proc/meminfo 2>/dev/null
 echo "@@netdev"; cat /proc/net/dev 2>/dev/null
 echo "@@diskstats"; cat /proc/diskstats 2>/dev/null
+echo "@@loadavg"; cat /proc/loadavg 2>/dev/null
 echo "@@cpumodel"; grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2-
 echo "@@cpufreq"; cat /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq 2>/dev/null
 echo "@@temp"

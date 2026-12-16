@@ -19,6 +19,8 @@ pub struct CpuSnapshot {
     pub avg_mhz: Option<u64>,
     /// Package temperature in degrees Celsius, if a known hwmon sensor exists.
     pub temp_c: Option<f64>,
+    /// System load averages over 1, 5 and 15 minutes, if /proc/loadavg could be read.
+    pub load_avg: Option<[f64; 3]>,
     /// Total CPU ticks across all cores since the previous sample (for per-process CPU %).
     pub ticks_delta: u64,
 }
@@ -70,6 +72,7 @@ impl CpuSampler {
             cores,
             avg_mhz,
             temp_c: snap.temp_c,
+            load_avg: parse_loadavg(&snap.loadavg),
             ticks_delta,
         }
     }
@@ -112,4 +115,10 @@ fn parse_stat(text: &str) -> (Option<Times>, Vec<Times>) {
         }
     }
     (overall, cores)
+}
+
+/// Reads the three load averages from the first fields of /proc/loadavg.
+fn parse_loadavg(text: &str) -> Option<[f64; 3]> {
+    let mut fields = text.split_whitespace().map(|f| f.parse::<f64>().ok());
+    Some([fields.next()??, fields.next()??, fields.next()??])
 }

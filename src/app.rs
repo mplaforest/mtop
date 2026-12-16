@@ -978,7 +978,9 @@ impl App {
             View::Detail => match key.code {
                 KeyCode::Char('q') | KeyCode::Char('Q') => return self.ask_quit(),
                 KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Esc | KeyCode::Backspace => self.back(),
-                KeyCode::Char('r') | KeyCode::Char('R') => self.reload_logs(),
+                KeyCode::Char('k') | KeyCode::Char('K') => self.begin_kill(),
+                KeyCode::Char('r') | KeyCode::Char('R') => self.begin_renice(),
+                KeyCode::Char('j') | KeyCode::Char('J') => self.reload_logs(),
                 _ => {}
             },
         }
@@ -1014,6 +1016,12 @@ impl App {
 
     /// The selected process, as (pid, name), or a message saying why there is none.
     fn selected_process(&mut self) -> Option<(u32, String)> {
+        // In the detail view, act on the process being shown.
+        if self.view == View::Detail
+            && let Some(d) = &self.detail
+        {
+            return Some((d.pid, d.name.clone()));
+        }
         let Some(pid) = self.selected_pid else {
             self.message = Some("Select a process first".into());
             return None;
